@@ -323,6 +323,17 @@ class Page:
     def _objects(self, kind: int) -> list[pdfium.PdfObject]:
         return list(self._page.get_objects(filter=[kind], max_depth=0))
 
+    def _nested_images(self) -> list[tuple[pdfium.PdfObject, Matrix]]:
+        # Images inside a form XObject use the form's coordinates, so carry the form matrix.
+        out, stack = [], [(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)]
+        for o in self._page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE, raw.FPDF_PAGEOBJ_FORM]):
+            del stack[o.level + 1:]
+            if o.type == raw.FPDF_PAGEOBJ_FORM:
+                stack.append(_mul(o.get_matrix().get(), stack[-1]))
+            else:
+                out.append((o, stack[-1]))
+        return out
+
     def _path_box(self, obj: pdfium.PdfObject) -> Rect:
         width, fill, stroke = ctypes.c_float(), ctypes.c_int(), ctypes.c_int()
         raw.FPDFPageObj_GetStrokeWidth(obj, ctypes.byref(width))
@@ -356,10 +367,17 @@ class Page:
         return hidden if n == count else set()  # the indexes line up only when pdfium lists the same images
 
     def image_boxes(self) -> list[Rect]:
-        images = self._objects(raw.FPDF_PAGEOBJ_IMAGE)
-        hidden = self._hidden_images(len(images))
+        images = self._nested_images()
+        hidden = self._hidden_images(sum(o.level == 0 for o, _ in images))
+        top = -1  # the hidden-layer indexes cover top-level images only
+        boxes = []
+        for o, m in images:
+            top += o.level == 0
+            if o.level or top not in hidden:
+                xs, ys = zip(*(_apply(m, x, y) for x in o.get_bounds()[::2] for y in o.get_bounds()[1::2]), strict=True)
+                boxes.append(self._box(min(xs), min(ys), max(xs), max(ys)))
         # PDFium types some image-painted shapes as shading objects, so count them as images
-        return [self._box(*o.get_bounds()) for o in (*(o for i, o in enumerate(images) if i not in hidden), *self._objects(raw.FPDF_PAGEOBJ_SHADING))]
+        return boxes + [self._box(*o.get_bounds()) for o in self._objects(raw.FPDF_PAGEOBJ_SHADING)]
 
     def drawing_clusters(self) -> list[Rect]:
         return _merge([self._path_box(o) for o in self._objects(raw.FPDF_PAGEOBJ_PATH)], 3)
