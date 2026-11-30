@@ -15,7 +15,7 @@ from omni_ingest.agent.document import ImageExtractionAgent, RasterizeAgent
 from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource, StepStatus
 from omni_ingest.core.output import MarkdownDirOutput
 from omni_ingest.core.pipeline import IngestionContext
-from omni_ingest.pdf import Pdf
+from omni_ingest.pdf import Pdf, _cluster
 
 PDFS = Path(__file__).parent.parent / "resources" / "pdf"
 IMGS = Path(__file__).parent.parent / "resources" / "img"
@@ -563,3 +563,20 @@ def test_vector_figure_inside_form_xobject_is_clustered_and_oversized_background
     with Pdf.open(_form_pdf(pypdf.PdfWriter(), b"0 0 1000 1000 re f 0 g 10 10 50 50 re f", DictionaryObject())) as pdf:
         (box,) = pdf.page(0).drawing_clusters()
     assert box == pytest.approx((20, 80, 120, 180), abs=TOL)
+
+
+def test_cluster_joins_boxes_within_the_gap_and_drops_small_clusters():
+    assert _cluster([(0, 0, 10, 10), (11, 0, 20, 10), (50, 50, 52, 52)], 3) == [(0, 0, 20, 10)]
+
+
+def test_stacked_bordered_boxes_with_small_squares_are_not_a_table():
+    content = b"10 10 100 30 re S 12 45 96 30 re S 10 80 100 30 re S 30 20 4 4 re f 60 55 4 4 re f"
+    with Pdf.open(_form_pdf(pypdf.PdfWriter(), content, DictionaryObject())) as pdf:
+        assert pdf.page(0).table_boxes() == []
+
+
+def test_ruled_grid_of_cells_is_a_table():
+    content = b" ".join(b"%d %d 30 30 re S" % (10 + 30 * col, 10 + 30 * row) for row in range(3) for col in range(3))
+    with Pdf.open(_form_pdf(pypdf.PdfWriter(), content, DictionaryObject())) as pdf:
+        (box,) = pdf.page(0).table_boxes()
+    assert box == pytest.approx((20, 0, 200, 180), abs=TOL)

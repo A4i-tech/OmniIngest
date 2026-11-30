@@ -3,7 +3,7 @@ from __future__ import annotations
 import ctypes
 import io
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from typing import Any
@@ -42,6 +42,26 @@ def _merge(boxes: list[Rect], gap: float) -> list[Rect]:
     return boxes
 
 
+def _cluster(boxes: list[Rect], gap: float) -> list[Rect]:
+    # PyMuPDF cluster_drawings: each pass grows from the first box, and earlier clusters are never revisited, so clusters may overlap
+    def order(rects: Iterable[Rect]) -> list[Rect]:
+        return sorted(set(rects), key=lambda r: (r[3], r[0]))
+
+    rects, out = order(boxes), []
+    while rects:
+        first, grown = rects[0], True
+        while grown:
+            grown = False
+            for i in range(len(rects) - 1, 0, -1):
+                if _near(rects[i], first, gap):
+                    first = (min(first[0], rects[i][0]), min(first[1], rects[i][1]), max(first[2], rects[i][2]), max(first[3], rects[i][3]))
+                    del rects[i]
+                    grown = True
+        out.append(first)
+        rects = order(rects[1:])
+    return [r for r in order(out) if r[2] - r[0] > gap and r[3] - r[1] > gap]
+
+
 def _overlaps(a: Rect, b: Rect) -> bool:
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
@@ -62,6 +82,12 @@ def _oc_hidden(oc: Any, off: set[int], on: set[int], base_off: bool) -> bool:
 
 def _within(e: Rect, box: Rect) -> bool:
     return box[0] - 0.5 <= e[0] and box[1] - 0.5 <= e[1] and e[2] <= box[2] + 0.5 and e[3] <= box[3] + 0.5
+
+
+def _lines(positions: Iterable[float]) -> int:
+    # Rule positions within 3 pt count as one line, as in PyMuPDF snapping
+    ordered = sorted(positions)
+    return sum(b - a > 3 for a, b in zip(ordered, ordered[1:], strict=False)) + 1 if ordered else 0
 
 
 def _mul(m: Matrix, n: Matrix) -> Matrix:
@@ -385,7 +411,7 @@ class Page:
         return boxes + [self._box(*o.get_bounds()) for o in self._objects(raw.FPDF_PAGEOBJ_SHADING)]
 
     def drawing_clusters(self) -> list[Rect]:
-        return _merge(self._path_boxes(), 3)
+        return _cluster(self._path_boxes(), 3)
 
     def table_boxes(self) -> list[Rect]:
         h: list[Rect] = []
@@ -396,13 +422,16 @@ class Page:
             x0, y0, x1, y1 = self._path_box(o, m)
             if min(x1 - x0, y1 - y0) <= 2:
                 (h if x1 - x0 >= y1 - y0 else v).append((x0, y0, x1, y1))
-            elif raw.FPDFPath_CountSegments(o) <= 5:
+            elif raw.FPDFPath_CountSegments(o) <= 5 and max(x1 - x0, y1 - y0) > 10:  # small squares are bullets, not cells
                 h += [(x0, y0, x1, y0), (x0, y1, x1, y1)]
                 v += [(x0, y0, x0, y1), (x1, y0, x1, y1)]
         tables = []
         for box in _merge(h + v, 1):
-            rows, cols = {round(e[1]) for e in h if _within(e, box)}, {round(e[0]) for e in v if _within(e, box)}
-            if len(rows) >= 3 and len(cols) >= 3:
+            hs, vs = _merge([e for e in h if _within(e, box)], 1), _merge([e for e in v if _within(e, box)], 1)
+            # A grid line counts only when it crosses at least 3 lines of the other direction
+            rows = [e[1] for e in hs if _lines(x[0] for x in vs if e[0] - 1 <= x[0] <= e[2] + 1 and x[1] - 1 <= e[1] <= x[3] + 1) >= 3]
+            cols = [e[0] for e in vs if _lines(y[1] for y in hs if e[1] - 1 <= y[1] <= e[3] + 1 and y[0] - 1 <= e[0] <= y[2] + 1) >= 3]
+            if _lines(rows) >= 3 and _lines(cols) >= 3:
                 tables.append(box)
         return tables
 
