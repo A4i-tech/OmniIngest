@@ -365,13 +365,30 @@ class Page:
         boxes = (self._path_box(o, m) for o, m in self._nested(raw.FPDF_PAGEOBJ_PATH))
         return [b for b in boxes if _within(b, self.rect)]
 
+    def _clip(self, obj: pdfium.PdfObject, m: Matrix) -> Rect:
+        box = (-math.inf, -math.inf, math.inf, math.inf)
+        clip = raw.FPDFPageObj_GetClipPath(obj)
+        for i in range(raw.FPDFClipPath_CountPaths(clip) if clip else 0):
+            points = []
+            for j in range(raw.FPDFClipPath_CountPathSegments(clip, i)):
+                x, y = ctypes.c_float(), ctypes.c_float()
+                raw.FPDFPathSegment_GetPoint(raw.FPDFClipPath_GetPathSegment(clip, i, j), ctypes.byref(x), ctypes.byref(y))
+                points.append(_apply(m, x.value, y.value))
+            xs, ys = zip(*points, strict=True)
+            box = (max(box[0], min(xs)), max(box[1], min(ys)), min(box[2], max(xs)), min(box[3], max(ys)))
+        return box
+
     def _path_box(self, obj: pdfium.PdfObject, m: Matrix) -> Rect:
         width, fill, stroke = ctypes.c_float(), ctypes.c_int(), ctypes.c_int()
         raw.FPDFPageObj_GetStrokeWidth(obj, ctypes.byref(width))
         raw.FPDFPath_GetDrawMode(obj, ctypes.byref(fill), ctypes.byref(stroke))
         xs, ys = zip(*(_apply(m, x, y) for x in obj.get_bounds()[::2] for y in obj.get_bounds()[1::2]), strict=True)
         s = (width.value if stroke.value else 0) * math.hypot(m[0], m[1])  # PDFium inflates stroked bounds by the full width
-        return self._box(min(xs) + s, min(ys) + s, max(xs) - s, max(ys) - s)
+        x0, y0, x1, y1 = min(xs) + s, min(ys) + s, max(xs) - s, max(ys) - s
+        if _within(self._box(x0, y0, x1, y1), self.rect):
+            return self._box(x0, y0, x1, y1)
+        cx0, cy0, cx1, cy1 = self._clip(obj, m)  # PyMuPDF reports the visible part of a path that leaves the page
+        return self._box(*(min(max(v, lo), hi) for v, lo, hi in ((x0, cx0, cx1), (y0, cy0, cy1), (x1, cx0, cx1), (y1, cy0, cy1))))
 
     def _hidden_images(self, count: int) -> set[int]:
         root: Any = self._pdf.reader.trailer["/Root"]
