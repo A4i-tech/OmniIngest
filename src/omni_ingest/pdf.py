@@ -323,10 +323,10 @@ class Page:
     def _objects(self, kind: int) -> list[pdfium.PdfObject]:
         return list(self._page.get_objects(filter=[kind], max_depth=0))
 
-    def _nested_images(self) -> list[tuple[pdfium.PdfObject, Matrix]]:
-        # Images inside a form XObject use the form's coordinates, so carry the form matrix.
+    def _nested(self, kind: int) -> list[tuple[pdfium.PdfObject, Matrix]]:
+        # Objects inside a form XObject use the form's coordinates, so carry the form matrix.
         out, stack = [], [(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)]
-        for o in self._page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE, raw.FPDF_PAGEOBJ_FORM]):
+        for o in self._page.get_objects(filter=[kind, raw.FPDF_PAGEOBJ_FORM]):
             del stack[o.level + 1:]
             if o.type == raw.FPDF_PAGEOBJ_FORM:
                 stack.append(_mul(o.get_matrix().get(), stack[-1]))
@@ -334,13 +334,18 @@ class Page:
                 out.append((o, stack[-1]))
         return out
 
-    def _path_box(self, obj: pdfium.PdfObject) -> Rect:
+    def _path_boxes(self) -> list[Rect]:
+        # Like PyMuPDF, ignore paths that leave the page, such as a form's oversized background.
+        boxes = (self._path_box(o, m) for o, m in self._nested(raw.FPDF_PAGEOBJ_PATH))
+        return [b for b in boxes if _within(b, self.rect)]
+
+    def _path_box(self, obj: pdfium.PdfObject, m: Matrix) -> Rect:
         width, fill, stroke = ctypes.c_float(), ctypes.c_int(), ctypes.c_int()
         raw.FPDFPageObj_GetStrokeWidth(obj, ctypes.byref(width))
         raw.FPDFPath_GetDrawMode(obj, ctypes.byref(fill), ctypes.byref(stroke))
-        x0, y0, x1, y1 = obj.get_bounds()
-        s = width.value if stroke.value else 0  # PDFium inflates stroked bounds by the full width
-        return self._box(x0 + s, y0 + s, x1 - s, y1 - s)
+        xs, ys = zip(*(_apply(m, x, y) for x in obj.get_bounds()[::2] for y in obj.get_bounds()[1::2]), strict=True)
+        s = (width.value if stroke.value else 0) * math.hypot(m[0], m[1])  # PDFium inflates stroked bounds by the full width
+        return self._box(min(xs) + s, min(ys) + s, max(xs) - s, max(ys) - s)
 
     def _hidden_images(self, count: int) -> set[int]:
         root: Any = self._pdf.reader.trailer["/Root"]
@@ -367,7 +372,7 @@ class Page:
         return hidden if n == count else set()  # the indexes line up only when pdfium lists the same images
 
     def image_boxes(self) -> list[Rect]:
-        images = self._nested_images()
+        images = self._nested(raw.FPDF_PAGEOBJ_IMAGE)
         hidden = self._hidden_images(sum(o.level == 0 for o, _ in images))
         top = -1  # the hidden-layer indexes cover top-level images only
         boxes = []
@@ -380,15 +385,15 @@ class Page:
         return boxes + [self._box(*o.get_bounds()) for o in self._objects(raw.FPDF_PAGEOBJ_SHADING)]
 
     def drawing_clusters(self) -> list[Rect]:
-        return _merge([self._path_box(o) for o in self._objects(raw.FPDF_PAGEOBJ_PATH)], 3)
+        return _merge(self._path_boxes(), 3)
 
     def table_boxes(self) -> list[Rect]:
         h: list[Rect] = []
         v: list[Rect] = []
-        for o in self._objects(raw.FPDF_PAGEOBJ_PATH):
+        for o, m in self._nested(raw.FPDF_PAGEOBJ_PATH):
             if any(raw.FPDFPathSegment_GetType(raw.FPDFPath_GetPathSegment(o, i)) == raw.FPDF_SEGMENT_BEZIERTO for i in range(raw.FPDFPath_CountSegments(o))):
                 continue
-            x0, y0, x1, y1 = self._path_box(o)
+            x0, y0, x1, y1 = self._path_box(o, m)
             if min(x1 - x0, y1 - y0) <= 2:
                 (h if x1 - x0 >= y1 - y0 else v).append((x0, y0, x1, y1))
             elif raw.FPDFPath_CountSegments(o) <= 5:

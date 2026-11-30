@@ -533,24 +533,33 @@ def test_redact_drops_the_page_thumbnail():
     assert "/Thumb" not in pypdf.PdfReader(io.BytesIO(redacted(data, (20, 20, 80, 80)))).pages[0]
 
 
-def test_image_inside_form_xobject_is_extracted_in_page_coordinates():
-    writer = pypdf.PdfWriter()
+def _form_pdf(writer: pypdf.PdfWriter, content: bytes, resources: DictionaryObject) -> bytes:
     page = writer.add_blank_page(200, 200)
+    form = DecodedStreamObject()
+    form.set_data(content)
+    form.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"), NameObject("/BBox"): ArrayObject(NumberObject(v) for v in (0, 0, 1000, 1000)),
+                 NameObject("/Matrix"): ArrayObject(NumberObject(v) for v in (2, 0, 0, 2, 0, 0)), NameObject("/Resources"): resources})
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Fm"): writer._add_object(form)})})
+    page[NameObject("/Contents")] = writer._add_object(DecodedStreamObject())
+    page["/Contents"].get_object().set_data(b"/Fm Do")
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def test_image_inside_form_xobject_is_extracted_in_page_coordinates():
     image = DecodedStreamObject()
     image.set_data(bytes([255, 0, 0] * 4))
     image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"), NameObject("/Width"): NumberObject(2), NameObject("/Height"): NumberObject(2),
                   NameObject("/ColorSpace"): NameObject("/DeviceRGB"), NameObject("/BitsPerComponent"): NumberObject(8)})
-    form = DecodedStreamObject()
-    form.set_data(b"q 50 0 0 50 10 20 cm /Im Do Q")
-    form.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"), NameObject("/BBox"): ArrayObject(NumberObject(v) for v in (0, 0, 100, 100)),
-                 NameObject("/Matrix"): ArrayObject(NumberObject(v) for v in (2, 0, 0, 2, 0, 0)),
-                 NameObject("/Resources"): DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Im"): writer._add_object(image)})})})
-    page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Fm"): writer._add_object(form)})})
-    content = DecodedStreamObject()
-    content.set_data(b"/Fm Do")
-    page[NameObject("/Contents")] = writer._add_object(content)
-    buf = io.BytesIO()
-    writer.write(buf)
-    with Pdf.open(buf.getvalue()) as pdf:
+    writer = pypdf.PdfWriter()
+    resources = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Im"): writer._add_object(image)})})
+    with Pdf.open(_form_pdf(writer, b"q 50 0 0 50 10 20 cm /Im Do Q", resources)) as pdf:
         (box,) = pdf.page(0).image_boxes()
     assert box == pytest.approx((20, 60, 120, 160), abs=TOL)
+
+
+def test_vector_figure_inside_form_xobject_is_clustered_and_oversized_background_is_ignored():
+    with Pdf.open(_form_pdf(pypdf.PdfWriter(), b"0 0 1000 1000 re f 0 g 10 10 50 50 re f", DictionaryObject())) as pdf:
+        (box,) = pdf.page(0).drawing_clusters()
+    assert box == pytest.approx((20, 80, 120, 180), abs=TOL)
