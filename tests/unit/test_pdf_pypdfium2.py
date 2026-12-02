@@ -533,8 +533,9 @@ def test_redact_drops_the_page_thumbnail():
     assert "/Thumb" not in pypdf.PdfReader(io.BytesIO(redacted(data, (20, 20, 80, 80)))).pages[0]
 
 
-def _form_pdf(writer: pypdf.PdfWriter, content: bytes, resources: DictionaryObject) -> bytes:
+def _form_pdf(writer: pypdf.PdfWriter, content: bytes, resources: DictionaryObject, rotate: int = 0) -> bytes:
     page = writer.add_blank_page(200, 200)
+    page.rotate(rotate)
     form = DecodedStreamObject()
     form.set_data(content)
     form.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"), NameObject("/BBox"): ArrayObject(NumberObject(v) for v in (0, 0, 1000, 1000)),
@@ -563,6 +564,28 @@ def test_vector_figure_inside_form_xobject_is_clustered_and_oversized_background
     with Pdf.open(_form_pdf(pypdf.PdfWriter(), b"0 0 1000 1000 re f 0 g 10 10 50 50 re f", DictionaryObject())) as pdf:
         (box,) = pdf.page(0).drawing_clusters()
     assert box == pytest.approx((20, 80, 120, 180), abs=TOL)
+
+
+def test_path_leaving_the_page_is_cut_to_its_clip_inside_a_form_xobject():
+    content = b"q 20 20 60 60 re W n 0 0 1000 1000 re f Q 0 g 10 10 50 50 re f"
+    with Pdf.open(_form_pdf(pypdf.PdfWriter(), content, DictionaryObject())) as pdf:
+        (box,) = pdf.page(0).drawing_clusters()
+    assert box == pytest.approx((20, 40, 160, 180), abs=TOL)
+
+
+def test_image_and_vector_figure_inside_form_xobject_on_rotated_page_are_in_visible_coordinates():
+    image = DecodedStreamObject()
+    image.set_data(bytes([255, 0, 0] * 4))
+    image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"), NameObject("/Width"): NumberObject(2), NameObject("/Height"): NumberObject(2),
+                  NameObject("/ColorSpace"): NameObject("/DeviceRGB"), NameObject("/BitsPerComponent"): NumberObject(8)})
+    writer = pypdf.PdfWriter()
+    resources = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Im"): writer._add_object(image)})})
+    with Pdf.open(_form_pdf(writer, b"q 50 0 0 50 10 20 cm /Im Do Q 0 g 10 30 50 20 re f", resources, rotate=90)) as pdf:
+        page = pdf.page(0)
+        (image_box,) = page.image_boxes()
+        (figure,) = page.drawing_clusters()
+    assert image_box == pytest.approx((40, 20, 140, 120), abs=TOL)
+    assert figure == pytest.approx((60, 20, 100, 120), abs=TOL)
 
 
 def test_cluster_joins_boxes_within_the_gap_and_drops_small_clusters():
