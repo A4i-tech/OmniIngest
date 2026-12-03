@@ -15,7 +15,7 @@ from omni_ingest.agent.document import ImageExtractionAgent, RasterizeAgent
 from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource, StepStatus
 from omni_ingest.core.output import MarkdownDirOutput
 from omni_ingest.core.pipeline import IngestionContext
-from omni_ingest.pdf import Pdf
+from omni_ingest.pdf import Pdf, _cluster
 
 PDFS = Path(__file__).parent.parent / "resources" / "pdf"
 IMGS = Path(__file__).parent.parent / "resources" / "img"
@@ -531,3 +531,75 @@ def test_redact_drops_the_page_thumbnail():
     data = one_page("BT /F1 20 Tf 20 100 Td (AB) Tj ET", setup=add_thumbnail)
     assert "/Thumb" in pypdf.PdfReader(io.BytesIO(data)).pages[0]
     assert "/Thumb" not in pypdf.PdfReader(io.BytesIO(redacted(data, (20, 20, 80, 80)))).pages[0]
+
+
+def _form_pdf(writer: pypdf.PdfWriter, content: bytes, resources: DictionaryObject, rotate: int = 0) -> bytes:
+    page = writer.add_blank_page(200, 200)
+    page.rotate(rotate)
+    form = DecodedStreamObject()
+    form.set_data(content)
+    form.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"), NameObject("/BBox"): ArrayObject(NumberObject(v) for v in (0, 0, 1000, 1000)),
+                 NameObject("/Matrix"): ArrayObject(NumberObject(v) for v in (2, 0, 0, 2, 0, 0)), NameObject("/Resources"): resources})
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Fm"): writer._add_object(form)})})
+    page[NameObject("/Contents")] = writer._add_object(DecodedStreamObject())
+    page["/Contents"].get_object().set_data(b"/Fm Do")
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def test_image_inside_form_xobject_is_extracted_in_page_coordinates():
+    image = DecodedStreamObject()
+    image.set_data(bytes([255, 0, 0] * 4))
+    image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"), NameObject("/Width"): NumberObject(2), NameObject("/Height"): NumberObject(2),
+                  NameObject("/ColorSpace"): NameObject("/DeviceRGB"), NameObject("/BitsPerComponent"): NumberObject(8)})
+    writer = pypdf.PdfWriter()
+    resources = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Im"): writer._add_object(image)})})
+    with Pdf.open(_form_pdf(writer, b"q 50 0 0 50 10 20 cm /Im Do Q", resources)) as pdf:
+        (box,) = pdf.page(0).image_boxes()
+    assert box == pytest.approx((20, 60, 120, 160), abs=TOL)
+
+
+def test_vector_figure_inside_form_xobject_is_clustered_and_oversized_background_is_ignored():
+    with Pdf.open(_form_pdf(pypdf.PdfWriter(), b"0 0 1000 1000 re f 0 g 10 10 50 50 re f", DictionaryObject())) as pdf:
+        (box,) = pdf.page(0).drawing_clusters()
+    assert box == pytest.approx((20, 80, 120, 180), abs=TOL)
+
+
+def test_path_leaving_the_page_is_cut_to_its_clip_inside_a_form_xobject():
+    content = b"q 20 20 60 60 re W n 0 0 1000 1000 re f Q 0 g 10 10 50 50 re f"
+    with Pdf.open(_form_pdf(pypdf.PdfWriter(), content, DictionaryObject())) as pdf:
+        (box,) = pdf.page(0).drawing_clusters()
+    assert box == pytest.approx((20, 40, 160, 180), abs=TOL)
+
+
+def test_image_and_vector_figure_inside_form_xobject_on_rotated_page_are_in_visible_coordinates():
+    image = DecodedStreamObject()
+    image.set_data(bytes([255, 0, 0] * 4))
+    image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"), NameObject("/Width"): NumberObject(2), NameObject("/Height"): NumberObject(2),
+                  NameObject("/ColorSpace"): NameObject("/DeviceRGB"), NameObject("/BitsPerComponent"): NumberObject(8)})
+    writer = pypdf.PdfWriter()
+    resources = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Im"): writer._add_object(image)})})
+    with Pdf.open(_form_pdf(writer, b"q 50 0 0 50 10 20 cm /Im Do Q 0 g 10 30 50 20 re f", resources, rotate=90)) as pdf:
+        page = pdf.page(0)
+        (image_box,) = page.image_boxes()
+        (figure,) = page.drawing_clusters()
+    assert image_box == pytest.approx((40, 20, 140, 120), abs=TOL)
+    assert figure == pytest.approx((60, 20, 100, 120), abs=TOL)
+
+
+def test_cluster_joins_boxes_within_the_gap_and_drops_small_clusters():
+    assert _cluster([(0, 0, 10, 10), (11, 0, 20, 10), (50, 50, 52, 52)], 3) == [(0, 0, 20, 10)]
+
+
+def test_stacked_bordered_boxes_with_small_squares_are_not_a_table():
+    content = b"10 10 100 30 re S 12 45 96 30 re S 10 80 100 30 re S 30 20 4 4 re f 60 55 4 4 re f"
+    with Pdf.open(_form_pdf(pypdf.PdfWriter(), content, DictionaryObject())) as pdf:
+        assert pdf.page(0).table_boxes() == []
+
+
+def test_ruled_grid_of_cells_is_a_table():
+    content = b" ".join(b"%d %d 30 30 re S" % (10 + 30 * col, 10 + 30 * row) for row in range(3) for col in range(3))
+    with Pdf.open(_form_pdf(pypdf.PdfWriter(), content, DictionaryObject())) as pdf:
+        (box,) = pdf.page(0).table_boxes()
+    assert box == pytest.approx((20, 0, 200, 180), abs=TOL)

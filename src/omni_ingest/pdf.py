@@ -3,7 +3,7 @@ from __future__ import annotations
 import ctypes
 import io
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from typing import Any
@@ -42,6 +42,26 @@ def _merge(boxes: list[Rect], gap: float) -> list[Rect]:
     return boxes
 
 
+def _cluster(boxes: list[Rect], gap: float) -> list[Rect]:
+    # PyMuPDF cluster_drawings: each pass grows from the first box, and earlier clusters are never revisited, so clusters may overlap
+    def order(rects: Iterable[Rect]) -> list[Rect]:
+        return sorted(set(rects), key=lambda r: (r[3], r[0]))
+
+    rects, out = order(boxes), []
+    while rects:
+        first, grown = rects[0], True
+        while grown:
+            grown = False
+            for i in range(len(rects) - 1, 0, -1):
+                if _near(rects[i], first, gap):
+                    first = (min(first[0], rects[i][0]), min(first[1], rects[i][1]), max(first[2], rects[i][2]), max(first[3], rects[i][3]))
+                    del rects[i]
+                    grown = True
+        out.append(first)
+        rects = order(rects[1:])
+    return [r for r in order(out) if r[2] - r[0] > gap and r[3] - r[1] > gap]
+
+
 def _overlaps(a: Rect, b: Rect) -> bool:
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
@@ -62,6 +82,12 @@ def _oc_hidden(oc: Any, off: set[int], on: set[int], base_off: bool) -> bool:
 
 def _within(e: Rect, box: Rect) -> bool:
     return box[0] - 0.5 <= e[0] and box[1] - 0.5 <= e[1] and e[2] <= box[2] + 0.5 and e[3] <= box[3] + 0.5
+
+
+def _lines(positions: Iterable[float]) -> int:
+    # Rule positions within 3 pt count as one line, as in PyMuPDF snapping
+    ordered = sorted(positions)
+    return sum(b - a > 3 for a, b in zip(ordered, ordered[1:], strict=False)) + 1 if ordered else 0
 
 
 def _mul(m: Matrix, n: Matrix) -> Matrix:
@@ -323,13 +349,46 @@ class Page:
     def _objects(self, kind: int) -> list[pdfium.PdfObject]:
         return list(self._page.get_objects(filter=[kind], max_depth=0))
 
-    def _path_box(self, obj: pdfium.PdfObject) -> Rect:
+    def _nested(self, kind: int) -> list[tuple[pdfium.PdfObject, Matrix]]:
+        # Objects inside a form XObject use the form's coordinates, so carry the form matrix.
+        out, stack = [], [(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)]
+        for o in self._page.get_objects(filter=[kind, raw.FPDF_PAGEOBJ_FORM]):
+            del stack[o.level + 1:]
+            if o.type == raw.FPDF_PAGEOBJ_FORM:
+                stack.append(_mul(o.get_matrix().get(), stack[-1]))
+            else:
+                out.append((o, stack[-1]))
+        return out
+
+    def _path_boxes(self) -> list[Rect]:
+        # Like PyMuPDF, ignore paths that leave the page, such as a form's oversized background.
+        boxes = (self._path_box(o, m) for o, m in self._nested(raw.FPDF_PAGEOBJ_PATH))
+        return [b for b in boxes if _within(b, self.rect)]
+
+    def _clip(self, obj: pdfium.PdfObject, m: Matrix) -> Rect:
+        box = (-math.inf, -math.inf, math.inf, math.inf)
+        clip = raw.FPDFPageObj_GetClipPath(obj)
+        for i in range(raw.FPDFClipPath_CountPaths(clip) if clip else 0):
+            points = []
+            for j in range(raw.FPDFClipPath_CountPathSegments(clip, i)):
+                x, y = ctypes.c_float(), ctypes.c_float()
+                raw.FPDFPathSegment_GetPoint(raw.FPDFClipPath_GetPathSegment(clip, i, j), ctypes.byref(x), ctypes.byref(y))
+                points.append(_apply(m, x.value, y.value))
+            xs, ys = zip(*points, strict=True)
+            box = (max(box[0], min(xs)), max(box[1], min(ys)), min(box[2], max(xs)), min(box[3], max(ys)))
+        return box
+
+    def _path_box(self, obj: pdfium.PdfObject, m: Matrix) -> Rect:
         width, fill, stroke = ctypes.c_float(), ctypes.c_int(), ctypes.c_int()
         raw.FPDFPageObj_GetStrokeWidth(obj, ctypes.byref(width))
         raw.FPDFPath_GetDrawMode(obj, ctypes.byref(fill), ctypes.byref(stroke))
-        x0, y0, x1, y1 = obj.get_bounds()
-        s = width.value if stroke.value else 0  # PDFium inflates stroked bounds by the full width
-        return self._box(x0 + s, y0 + s, x1 - s, y1 - s)
+        xs, ys = zip(*(_apply(m, x, y) for x in obj.get_bounds()[::2] for y in obj.get_bounds()[1::2]), strict=True)
+        s = (width.value if stroke.value else 0) * math.hypot(m[0], m[1])  # PDFium inflates stroked bounds by the full width
+        x0, y0, x1, y1 = min(xs) + s, min(ys) + s, max(xs) - s, max(ys) - s
+        if _within(self._box(x0, y0, x1, y1), self.rect):
+            return self._box(x0, y0, x1, y1)
+        cx0, cy0, cx1, cy1 = self._clip(obj, m)  # PyMuPDF reports the visible part of a path that leaves the page
+        return self._box(*(min(max(v, lo), hi) for v, lo, hi in ((x0, cx0, cx1), (y0, cy0, cy1), (x1, cx0, cx1), (y1, cy0, cy1))))
 
     def _hidden_images(self, count: int) -> set[int]:
         root: Any = self._pdf.reader.trailer["/Root"]
@@ -356,30 +415,40 @@ class Page:
         return hidden if n == count else set()  # the indexes line up only when pdfium lists the same images
 
     def image_boxes(self) -> list[Rect]:
-        images = self._objects(raw.FPDF_PAGEOBJ_IMAGE)
-        hidden = self._hidden_images(len(images))
+        images = self._nested(raw.FPDF_PAGEOBJ_IMAGE)
+        hidden = self._hidden_images(sum(o.level == 0 for o, _ in images))
+        top = -1  # the hidden-layer indexes cover top-level images only
+        boxes = []
+        for o, m in images:
+            top += o.level == 0
+            if o.level or top not in hidden:
+                xs, ys = zip(*(_apply(m, x, y) for x in o.get_bounds()[::2] for y in o.get_bounds()[1::2]), strict=True)
+                boxes.append(self._box(min(xs), min(ys), max(xs), max(ys)))
         # PDFium types some image-painted shapes as shading objects, so count them as images
-        return [self._box(*o.get_bounds()) for o in (*(o for i, o in enumerate(images) if i not in hidden), *self._objects(raw.FPDF_PAGEOBJ_SHADING))]
+        return boxes + [self._box(*o.get_bounds()) for o in self._objects(raw.FPDF_PAGEOBJ_SHADING)]
 
     def drawing_clusters(self) -> list[Rect]:
-        return _merge([self._path_box(o) for o in self._objects(raw.FPDF_PAGEOBJ_PATH)], 3)
+        return _cluster(self._path_boxes(), 3)
 
     def table_boxes(self) -> list[Rect]:
         h: list[Rect] = []
         v: list[Rect] = []
-        for o in self._objects(raw.FPDF_PAGEOBJ_PATH):
+        for o, m in self._nested(raw.FPDF_PAGEOBJ_PATH):
             if any(raw.FPDFPathSegment_GetType(raw.FPDFPath_GetPathSegment(o, i)) == raw.FPDF_SEGMENT_BEZIERTO for i in range(raw.FPDFPath_CountSegments(o))):
                 continue
-            x0, y0, x1, y1 = self._path_box(o)
+            x0, y0, x1, y1 = self._path_box(o, m)
             if min(x1 - x0, y1 - y0) <= 2:
                 (h if x1 - x0 >= y1 - y0 else v).append((x0, y0, x1, y1))
-            elif raw.FPDFPath_CountSegments(o) <= 5:
+            elif raw.FPDFPath_CountSegments(o) <= 5 and max(x1 - x0, y1 - y0) > 10:  # small squares are bullets, not cells
                 h += [(x0, y0, x1, y0), (x0, y1, x1, y1)]
                 v += [(x0, y0, x0, y1), (x1, y0, x1, y1)]
         tables = []
         for box in _merge(h + v, 1):
-            rows, cols = {round(e[1]) for e in h if _within(e, box)}, {round(e[0]) for e in v if _within(e, box)}
-            if len(rows) >= 3 and len(cols) >= 3:
+            hs, vs = _merge([e for e in h if _within(e, box)], 1), _merge([e for e in v if _within(e, box)], 1)
+            # A grid line counts only when it crosses at least 3 lines of the other direction
+            rows = [e[1] for e in hs if _lines(x[0] for x in vs if e[0] - 1 <= x[0] <= e[2] + 1 and x[1] - 1 <= e[1] <= x[3] + 1) >= 3]
+            cols = [e[0] for e in vs if _lines(y[1] for y in hs if e[1] - 1 <= y[1] <= e[3] + 1 and y[0] - 1 <= e[0] <= y[2] + 1) >= 3]
+            if _lines(rows) >= 3 and _lines(cols) >= 3:
                 tables.append(box)
         return tables
 
