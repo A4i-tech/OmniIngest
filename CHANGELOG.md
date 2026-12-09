@@ -4,6 +4,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Added
+
+- Optional Langfuse tracing of agent and embedder calls. See "Tracing with Langfuse" in `docs/advanced.md`.
+
 ## [2.0.1] - 2026-11-26
 
 ### Changed

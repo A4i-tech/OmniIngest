@@ -38,6 +38,7 @@ from .ocr import OcrFactory
 from .output import Output, OutputResult
 from .protocol import ContentResolver, MetadataStore, VectorStore
 from .speech import SttFactory, TTSFactory
+from .tracing import session_id, setup_tracing, trace_scope
 
 DEFAULT_MAX_CONCURRENT_RESOURCES = 8
 PIPELINE_RUNNERS: dict[UUID, PipelineRunner] = {}
@@ -176,6 +177,7 @@ class PipelineRunner:
         if not ctx.store:
             raise ValueError("Metadata store required in context")
 
+        setup_tracing()
         ctx = await self._resolve_resource_single(ctx)
         if not ctx.items:
             ctx.items = [KnowledgeItem(content=ctx.resource.content.model_copy(deep=True), tenant_id=ctx.tenant_id, source_uri=ctx.resource.uri)]
@@ -280,15 +282,16 @@ class PipelineRunner:
     async def _run_step(self, ctx: IngestionContext[ResolvedResource], step_name: str, step: Step, validation: list[ValidationCheck]) -> StepResult:
         token = _CURRENT_STEP.set((step_name, step))
         try:
-            if skipped := self._validate(ctx, validation, {"condition"})[0]:
-                return skipped.model_copy(update={"status": StepStatus.SKIPPED})
-            failed, stop_validation = self._validate(ctx, validation, {"before", "plain"})
-            if failed:
-                return failed
-            result = await step.run(ctx)
-            if result.status == StepStatus.SUCCESS and not stop_validation and (failed := self._validate(ctx, validation, {"after"}, result)[0]):
-                return failed
-            return result
+            with trace_scope(session_id=session_id(ctx), step=step_name):
+                if skipped := self._validate(ctx, validation, {"condition"})[0]:
+                    return skipped.model_copy(update={"status": StepStatus.SKIPPED})
+                failed, stop_validation = self._validate(ctx, validation, {"before", "plain"})
+                if failed:
+                    return failed
+                result = await step.run(ctx)
+                if result.status == StepStatus.SUCCESS and not stop_validation and (failed := self._validate(ctx, validation, {"after"}, result)[0]):
+                    return failed
+                return result
         except Exception as e:
             traceback.print_exception(e)
             return StepResult(status=StepStatus.FAILURE, error=str(e))

@@ -352,6 +352,25 @@ The `params` argument sets pipeline parameters. The `output` argument accepts an
     OmniIngest reads `Settings` once per process. Set environment variables before the first import of `omni_ingest`.
 
 
+## Tracing with Langfuse
+
+OmniIngest can send the model calls of its agents and embedders to Langfuse. Tracing is off by default. The library runs without Langfuse installed.
+
+1. Install the extra: `pip install omni-ingest[langfuse]`.
+2. Set these environment variables before the first import of `omni_ingest`: `LANGFUSE=true`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_SECRET_KEY`.
+3. For a self-hosted Langfuse, set `LANGFUSE_HOST` to its URL.
+
+`LANGFUSE_HOST` is optional. If you do not set it, the Langfuse SDK sends traces to Langfuse cloud (`https://cloud.langfuse.com`). Traces then carry your textbook content and other private content out of your network. Set `LANGFUSE_HOST` to keep traces inside your network.
+
+`PipelineRunner.run` tries to start tracing on each run. If the package or a key is missing, tracing stays off. OmniIngest logs the warning again on each run.
+
+Each trace carries the run ID as the Langfuse session ID. It also carries the pipeline step name as metadata. To group traces under your own job ID, set `run_id` on the `IngestionContext` before you call the runner. Or set `ctx.metadata["trace_session"]` to use your own job ID as the Langfuse session. The extract step tags each trace with the `page` of its item.
+
+OmniIngest does not trace these calls:
+
+- Translator calls and speech-to-text calls that use the OpenAI client directly.
+- Mistral and Sarvam OCR calls.
+
 ## PDF handling
 
 The PDF code lives in `omni_ingest/pdf.py`. It uses three libraries:

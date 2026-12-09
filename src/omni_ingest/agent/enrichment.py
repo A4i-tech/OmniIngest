@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 from ..core.config import KnownSpeechModelName, KnownTranslationModelName, settings
 from ..core.model import AgentMixin, ByteContent, JqExpression, KnowledgeItem, Step, StepResult, StepStatus
 from ..core.speech import SpeechFormat, TTSBuilderParams
+from ..core.tracing import trace_scope
 from ..port.translator import create_translator
 
 
@@ -185,8 +186,10 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
                     content.append("This is the final item. You can no longer call this tool.")
                 return [*content, await _content(item, ingestion_ctx)]
 
+            page = item_doc["metadata"].get("page")
             async with agent:
-                res = await agent.run(user_prompt, deps=ExtractAgentDeps(cursor=0, buffered_ids=tuple(item_ids)))
+                with trace_scope(page=page):
+                    res = await agent.run(user_prompt, deps=ExtractAgentDeps(cursor=0, buffered_ids=tuple(item_ids)))
             return item_doc, res.output.model_dump(mode="json")["output"]
 
 
