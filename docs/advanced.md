@@ -360,18 +360,21 @@ The host app must do these steps:
 
 1. Install Langfuse. The command `pip install omni-ingest[langfuse]` installs `langfuse>=3.9,<6`.
 2. Create the Langfuse client.
-3. Call `Agent.instrument_all(InstrumentationSettings(include_content=...))` once at startup.
+3. Call `Agent.instrument_all(settings)` and `Embedder.instrument_all(settings)` once at startup. Use `settings = InstrumentationSettings(include_content=...)`.
 
 The host app chooses the destination. Set `LANGFUSE_BASE_URL` or `LANGFUSE_HOST` to send traces to your own Langfuse server. The default is Langfuse cloud (`https://cloud.langfuse.com`). The host app also chooses whether traces record prompt and page content. Set `include_content=False` to keep content out of traces.
 
-Put the variables in the process environment. Or pass them to the Langfuse client in code. OmniIngest does not read `.env` files when you use it as a library.
+Put the variables in the process environment. Or pass them to the Langfuse client in code. The Langfuse SDK reads only the process environment. A `.env` file does not reach it, because OmniIngest loads `.env` into its own settings and not into the process environment.
 
 ```python
 from langfuse import Langfuse
 from pydantic_ai import Agent, InstrumentationSettings
+from pydantic_ai.embeddings import Embedder
 
 Langfuse(public_key="pk-...", secret_key="sk-...", base_url="https://langfuse.example.com")
-Agent.instrument_all(InstrumentationSettings(include_content=False))
+settings = InstrumentationSettings(include_content=False)
+Agent.instrument_all(settings)
+Embedder.instrument_all(settings)
 ```
 
 OmniIngest tags each model call with three values:
