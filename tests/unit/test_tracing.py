@@ -39,6 +39,31 @@ def test_propagates_string_metadata_without_none(monkeypatch):
     assert propagated == [{"session_id": "job-1", "metadata": {"step": "extract", "page": "3"}}]
 
 
+def test_enter_failure_runs_body(monkeypatch):
+    def propagate_attributes(**kwargs):
+        raise RuntimeError("bad key")
+
+    monkeypatch.setitem(sys.modules, "langfuse", types.SimpleNamespace(propagate_attributes=propagate_attributes))
+    ran = []
+    with tracing.trace_scope(session_id="job-1"):
+        ran.append(1)
+    assert ran == [1]
+
+
+def test_exit_failure_keeps_body_error(monkeypatch):
+    @contextmanager
+    def propagate_attributes(**kwargs):
+        try:
+            yield
+        finally:
+            raise RuntimeError("flush failed")
+
+    monkeypatch.setitem(sys.modules, "langfuse", types.SimpleNamespace(propagate_attributes=propagate_attributes))
+    with pytest.raises(ValueError, match="step broke"):
+        with tracing.trace_scope(session_id="job-1"):
+            raise ValueError("step broke")
+
+
 def test_real_langfuse_tags_child_spans():
     pytest.importorskip("langfuse", minversion="3.9")
     from langfuse import Langfuse
