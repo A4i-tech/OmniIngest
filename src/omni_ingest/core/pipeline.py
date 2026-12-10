@@ -101,6 +101,9 @@ class IngestionContext(Generic[ResourceT]):  # noqa: UP046
     items: list[KnowledgeItem] = field(default_factory=list)
     """The working set of knowledge items"""
 
+    resource_reader: Any = field(default=None, repr=False)
+    """Parsed resource PDF, shared by all page reads in this run"""
+
     def progress(self, completed: float, total: float, message: str | None = None) -> None:
         if current := _CURRENT_STEP.get():
             step_name, step = current
@@ -211,6 +214,9 @@ class PipelineRunner:
             return result
         finally:
             del PIPELINE_RUNNERS[ctx.run_id]
+            if ctx.resource_reader is not None:
+                ctx.resource_reader.close()
+                ctx.resource_reader.stream.close()  # PdfReader.close leaves a caller-supplied stream open
 
     async def flatten(self, ctx: IngestionContext[Any]) -> AsyncIterator[IngestionContext[ResolvedResource]]:
         if isinstance(ctx.resource, ResolvedResource):
@@ -218,7 +224,7 @@ class PipelineRunner:
             return
 
         async for resource in read_resources(str(ctx.resource)):
-            yield replace(ctx, run_id=uuid4(), resource=resource)
+            yield replace(ctx, run_id=uuid4(), resource=resource, resource_reader=None)
 
     async def run_flattened(self, ctx: IngestionContext[Any], max_concurrent: int = DEFAULT_MAX_CONCURRENT_RESOURCES) -> AsyncIterator[tuple[IngestionContext[ResolvedResource], list[StepResult]]]:
         if max_concurrent < 1:
