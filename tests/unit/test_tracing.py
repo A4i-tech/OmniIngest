@@ -1,58 +1,30 @@
-import logging
 import sys
 import types
 from contextlib import contextmanager
 
 import pytest
-from pydantic_ai import Agent
-from pydantic_ai.embeddings import Embedder
 
 from omni_ingest.core import tracing
 
 
-@pytest.fixture(autouse=True)
-def _reset_enabled(monkeypatch):
-    monkeypatch.setattr(tracing, "_enabled", False)
-
-
-def _on(monkeypatch):
-    monkeypatch.setattr(tracing.settings, "langfuse", True)
-    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
-    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
-
-
-def test_setup_off_is_noop_and_imports_no_langfuse(monkeypatch):
-    monkeypatch.setattr(tracing.settings, "langfuse", False)
-    monkeypatch.delitem(sys.modules, "langfuse", raising=False)
-    tracing.setup_tracing()
-    assert "langfuse" not in sys.modules
-    assert tracing._enabled is False
-
-
-def test_setup_without_langfuse_installed_warns(monkeypatch, caplog):
-    _on(monkeypatch)
+def test_no_langfuse_runs_body(monkeypatch):
     monkeypatch.setitem(sys.modules, "langfuse", None)
-    with caplog.at_level(logging.WARNING, logger=tracing.logger.name):
-        tracing.setup_tracing()
-    assert "omni-ingest[langfuse]" in caplog.text
-    assert tracing._enabled is False
+    ran = []
+    with tracing.trace_scope(session_id="job-1", step="extract"):
+        ran.append(1)
+    assert ran == [1]
 
 
-def test_missing_keys_warning_repeats_and_tracing_stays_off(monkeypatch, caplog):
-    monkeypatch.setattr(tracing.settings, "langfuse", True)
-    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
-    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
-    with caplog.at_level(logging.WARNING, logger=tracing.logger.name):
-        tracing.setup_tracing()
-        tracing.setup_tracing()
-    assert caplog.text.count("LANGFUSE_PUBLIC_KEY") == 2
-    assert tracing._enabled is False
+def test_langfuse_before_3_9_runs_body_without_tags(monkeypatch):
+    monkeypatch.setitem(sys.modules, "langfuse", types.ModuleType("langfuse"))
+    ran = []
+    with tracing.trace_scope(session_id="job-1"):
+        ran.append(1)
+    assert ran == [1]
 
 
-def test_enabled_path_instruments_once_and_propagates_attributes(monkeypatch):
-    _on(monkeypatch)
+def test_propagates_string_metadata_without_none(monkeypatch):
     propagated = []
-    clients = []
 
     @contextmanager
     def propagate_attributes(**kwargs):
@@ -60,21 +32,31 @@ def test_enabled_path_instruments_once_and_propagates_attributes(monkeypatch):
         yield
 
     fake = types.ModuleType("langfuse")
-    fake.get_client = lambda: clients.append(1)
     fake.propagate_attributes = propagate_attributes
     monkeypatch.setitem(sys.modules, "langfuse", fake)
-    calls = []
-    monkeypatch.setattr(Agent, "instrument_all", classmethod(lambda cls, *a, **k: calls.append("agent")))
-    monkeypatch.setattr(Embedder, "instrument_all", classmethod(lambda cls, *a, **k: calls.append("embedder")))
-
-    tracing.setup_tracing()
-    tracing.setup_tracing()
-    assert calls == ["agent", "embedder"]
-    assert len(clients) == 1
-
     with tracing.trace_scope(session_id="job-1", step="extract", page=3, extra=None):
         pass
     assert propagated == [{"session_id": "job-1", "metadata": {"step": "extract", "page": "3"}}]
+
+
+def test_real_langfuse_tags_child_spans():
+    pytest.importorskip("langfuse", minversion="3.9")
+    from langfuse import Langfuse
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    client = Langfuse(public_key="pk", secret_key="sk", base_url="http://127.0.0.1:9", tracer_provider=provider)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with tracing.trace_scope(session_id="job-1", step="extract", page=3):
+        with provider.get_tracer("t").start_as_current_span("model-call"):
+            pass
+    client.shutdown()
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["session.id"] == "job-1"
+    assert attrs["langfuse.trace.metadata.page"] == '"3"'
 
 
 def test_session_id_prefers_trace_session():

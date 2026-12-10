@@ -130,8 +130,6 @@ GraphStoreConfig: TypeAlias = Annotated[
 class Settings(BaseSettings):
     """Global application settings, loaded from environment variables or .env file."""
 
-    langfuse: bool = False
-
     default_chat_completion_model: KnownModelName | str = "openai:gpt-5-mini"
     """Default chat completion model to use during pipeline execution"""
 

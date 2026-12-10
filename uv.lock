@@ -3967,7 +3967,7 @@ requires-dist = [
     { name = "jq", specifier = ">=1.11.0" },
     { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "lancedb", specifier = ">=0.33.0" },
-    { name = "langfuse", marker = "extra == 'langfuse'", specifier = ">=3" },
+    { name = "langfuse", marker = "extra == 'langfuse'", specifier = ">=3.9,<6" },
     { name = "liblouis", marker = "sys_platform == 'linux' and extra == 'braille'", path = "dependencies/liblouis-3.38.0-py3-none-manylinux_2_34_x86_64.whl" },
     { name = "liblouis", marker = "sys_platform == 'win32' and extra == 'braille'", path = "dependencies/liblouis-3.38.0-py3-none-win_amd64.whl" },
     { name = "logfire", specifier = ">=4.37.0" },
@@ -4003,7 +4003,7 @@ requires-dist = [
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.50" },
     { name = "sqlmodel", specifier = ">=0.0.39" },
 ]
-provides-extras = ["anthropic", "braille", "bedrock", "cohere", "google", "groq", "langfuse", "huggingface", "mistral", "openrouter", "sentence-transformers", "storage", "voyageai", "xai"]
+provides-extras = ["anthropic", "braille", "bedrock", "cohere", "google", "groq", "huggingface", "langfuse", "mistral", "openrouter", "sentence-transformers", "storage", "voyageai", "xai"]
 
 [package.metadata.requires-dev]
 dev = [

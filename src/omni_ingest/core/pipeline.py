@@ -38,7 +38,7 @@ from .ocr import OcrFactory
 from .output import Output, OutputResult
 from .protocol import ContentResolver, MetadataStore, VectorStore
 from .speech import SttFactory, TTSFactory
-from .tracing import session_id, setup_tracing, trace_scope
+from .tracing import session_id, trace_scope
 
 DEFAULT_MAX_CONCURRENT_RESOURCES = 8
 PIPELINE_RUNNERS: dict[UUID, PipelineRunner] = {}
@@ -177,7 +177,6 @@ class PipelineRunner:
         if not ctx.store:
             raise ValueError("Metadata store required in context")
 
-        setup_tracing()
         ctx = await self._resolve_resource_single(ctx)
         if not ctx.items:
             ctx.items = [KnowledgeItem(content=ctx.resource.content.model_copy(deep=True), tenant_id=ctx.tenant_id, source_uri=ctx.resource.uri)]

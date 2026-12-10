@@ -354,17 +354,33 @@ The `params` argument sets pipeline parameters. The `output` argument accepts an
 
 ## Tracing with Langfuse
 
-OmniIngest can send the model calls of its agents and embedders to Langfuse. Tracing is off by default. The library runs without Langfuse installed.
+OmniIngest does not set up tracing. The host app does all setup. OmniIngest only tags model calls.
 
-1. Install the extra: `pip install omni-ingest[langfuse]`.
-2. Set these environment variables before the first import of `omni_ingest`: `LANGFUSE=true`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_SECRET_KEY`.
-3. For a self-hosted Langfuse, set `LANGFUSE_HOST` to its URL.
+The host app must do these steps:
 
-`LANGFUSE_HOST` is optional. If you do not set it, the Langfuse SDK sends traces to Langfuse cloud (`https://cloud.langfuse.com`). Traces then carry your textbook content and other private content out of your network. Set `LANGFUSE_HOST` to keep traces inside your network.
+1. Install Langfuse. The command `pip install omni-ingest[langfuse]` installs `langfuse>=3.9,<6`.
+2. Create the Langfuse client.
+3. Call `Agent.instrument_all(InstrumentationSettings(include_content=...))` once at startup.
 
-`PipelineRunner.run` tries to start tracing on each run. If the package or a key is missing, tracing stays off. OmniIngest logs the warning again on each run.
+The host app chooses the destination. Set `LANGFUSE_BASE_URL` or `LANGFUSE_HOST` to send traces to your own Langfuse server. The default is Langfuse cloud (`https://cloud.langfuse.com`). The host app also chooses whether traces record prompt and page content. Set `include_content=False` to keep content out of traces.
 
-Each trace carries the run ID as the Langfuse session ID. It also carries the pipeline step name as metadata. To group traces under your own job ID, set `run_id` on the `IngestionContext` before you call the runner. Or set `ctx.metadata["trace_session"]` to use your own job ID as the Langfuse session. The extract step tags each trace with the `page` of its item.
+Put the variables in the process environment. Or pass them to the Langfuse client in code. OmniIngest does not read `.env` files when you use it as a library.
+
+```python
+from langfuse import Langfuse
+from pydantic_ai import Agent, InstrumentationSettings
+
+Langfuse(public_key="pk-...", secret_key="sk-...", base_url="https://langfuse.example.com")
+Agent.instrument_all(InstrumentationSettings(include_content=False))
+```
+
+OmniIngest tags each model call with three values:
+
+- The Langfuse session. This is `ctx.metadata["trace_session"]`, or the run ID if you do not set it.
+- The step name.
+- The `page` of the extract item.
+
+The tags do nothing when Langfuse is not installed. They also do nothing when the host app did not set up Langfuse.
 
 OmniIngest does not trace these calls:
 
