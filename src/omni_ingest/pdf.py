@@ -362,7 +362,10 @@ class Page:
         return [self._box(*o.get_bounds()) for o in (*(o for i, o in enumerate(images) if i not in hidden), *self._objects(raw.FPDF_PAGEOBJ_SHADING))]
 
     def drawing_clusters(self) -> list[Rect]:
-        return _merge([self._path_box(o) for o in self._objects(raw.FPDF_PAGEOBJ_PATH)], 3)
+        x0, y0, x1, y1 = self.rect
+        boxes = [self._path_box(o) for o in self._objects(raw.FPDF_PAGEOBJ_PATH)]
+        # a page border or background path would absorb every figure in the merge
+        return _merge([b for b in boxes if (b[2] - b[0]) * (b[3] - b[1]) <= (x1 - x0) * (y1 - y0) * 0.8], 3)
 
     def table_boxes(self) -> list[Rect]:
         h: list[Rect] = []

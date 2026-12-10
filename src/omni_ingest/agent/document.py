@@ -37,10 +37,10 @@ class ImageExtractionAgent(BaseModel, Step):
     include_vector: bool = Field(default=True, description="Extract vector drawings")
     include_tables: bool = Field(default=False, description="Extract vector tables")
     deduplicate: bool = Field(default=True, description="Remove duplicate images from the same page")
-    merge_gap: NonNegativeFloat = Field(default=6, description="Merge regions that overlap or sit closer than this gap, in PDF points")
+    merge_gap: NonNegativeFloat = Field(default=0, description="Merge regions that overlap or sit closer than this gap, in PDF points")
     min_width: NonNegativeFloat = Field(default=0, description="Skip regions narrower than this, in PDF points")
     min_height: NonNegativeFloat = Field(default=0, description="Skip regions shorter than this, in PDF points")
-    band_height: NonNegativeFloat = Field(default=50, description="Skip regions wider than 80% of the page and shorter than this, in PDF points (page header bars and rules)")
+    band_height: NonNegativeFloat = Field(default=0, description="Skip regions wider than 80% of the page and shorter than this, in PDF points (page header bars and rules)")
     max_image_px: PositiveInt | None = Field(default=None, description="Downscale images so the longest side is at most this many pixels")
     replace: bool = Field(default=False, description="Replace existing items with extracted images")
     mode: Literal["preserve", "redact", "caption"] = Field(default="preserve", description=(

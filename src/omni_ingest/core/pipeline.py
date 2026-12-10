@@ -213,6 +213,8 @@ class PipelineRunner:
             return result
         finally:
             del PIPELINE_RUNNERS[ctx.run_id]
+            if ctx.resource_reader is not None:
+                ctx.resource_reader.close()
 
     async def flatten(self, ctx: IngestionContext[Any]) -> AsyncIterator[IngestionContext[ResolvedResource]]:
         if isinstance(ctx.resource, ResolvedResource):
@@ -220,7 +222,7 @@ class PipelineRunner:
             return
 
         async for resource in read_resources(str(ctx.resource)):
-            yield replace(ctx, run_id=uuid4(), resource=resource)
+            yield replace(ctx, run_id=uuid4(), resource=resource, resource_reader=None)
 
     async def run_flattened(self, ctx: IngestionContext[Any]) -> AsyncIterator[tuple[IngestionContext[ResolvedResource], list[StepResult]]]:
         queue = asyncio.Queue[tuple[IngestionContext[ResolvedResource], list[StepResult]] | BaseException | None]()

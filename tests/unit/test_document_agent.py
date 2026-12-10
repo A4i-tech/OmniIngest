@@ -82,7 +82,7 @@ def test_image_extraction_merges_regions_within_gap():
 
 def test_image_extraction_skips_thin_full_width_band_without_marker():
     pdf = pdf_with_rects((10, 10, 390, 40), (100, 150, 200, 250))
-    items = extract(pdf, mode="redact", min_width=1)
+    items = extract(pdf, mode="redact", band_height=50)
     assert len(items) == 1 and items[0].metadata["bbox"][1] == 150
 
 
@@ -91,3 +91,13 @@ def test_image_extraction_min_size_and_max_px():
     items = extract(pdf, min_width=20, min_height=20, max_image_px=50)
     assert len(items) == 1
     assert max(Image.open(io.BytesIO(items[0].content.data)).size) <= 50
+
+
+def test_image_extraction_defaults_keep_old_output():
+    pdf = pdf_with_rects((50, 100, 150, 200), (155, 100, 250, 200), (10, 10, 390, 40))
+    assert len(extract(pdf)) == 3
+
+
+def test_image_extraction_vector_page_border_does_not_swallow_figures():
+    pdf = pdf_with_rects((0, 0, 400, 400), (50, 100, 150, 200), (250, 250, 330, 350))
+    assert len(extract(pdf, include_tables=True)) == 2
