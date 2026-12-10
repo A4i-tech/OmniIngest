@@ -215,6 +215,7 @@ class PipelineRunner:
             del PIPELINE_RUNNERS[ctx.run_id]
             if ctx.resource_reader is not None:
                 ctx.resource_reader.close()
+                ctx.resource_reader.stream.close()  # PdfReader.close leaves a caller-supplied stream open
 
     async def flatten(self, ctx: IngestionContext[Any]) -> AsyncIterator[IngestionContext[ResolvedResource]]:
         if isinstance(ctx.resource, ResolvedResource):
