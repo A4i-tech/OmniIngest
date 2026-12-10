@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'linux'",
@@ -6123,7 +6123,7 @@ wheels = [
 
 [[package]]
 name = "sarvamai"
-version = "0.1.30"
+version = "0.1.48"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
@@ -6134,9 +6134,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0a/a3/28325a6abd8e0c83e392bfadb06c1bb6d26cd134de2473e38caae745d8eb/sarvamai-0.1.30.tar.gz", hash = "sha256:e53b78ea695351102e880f727715a94cca4d2c7730d9663160066b7618e964d4", size = 175653, upload-time = "2026-08-03T12:34:05.792Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/00/b3/ad5597ac688a16e85fdaebcbf7203260d2c45b27a0033279b05f77bd2845/sarvamai-0.1.48.tar.gz", hash = "sha256:ae05863bd7763e5187229b396cf7c9b84962c41bb3041ac4aeb4c7c1533d80eb", size = 286653, upload-time = "2026-11-19T20:26:30.065Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c5/65/45947ce30e325433e2960f428361e62bd4a69ce422c03c27191300204046/sarvamai-0.1.30-py3-none-any.whl", hash = "sha256:ab586559e041b8dbaa03a536d6c23383f6cda86e9ab9509519408cd54ea66f09", size = 361482, upload-time = "2026-08-03T12:34:04.623Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/c4/1858c1f3f7cfec4298bcbc552969a8a7187008fd02e3e1e5132ea8131291/sarvamai-0.1.48-py3-none-any.whl", hash = "sha256:8f991cb66dd5825ba54fb798a9f6781d8dfa02c1391d6876219b4875a856387a", size = 591833, upload-time = "2026-11-19T20:26:28.732Z" },
 ]
 
 [[package]]
