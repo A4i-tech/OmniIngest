@@ -352,6 +352,44 @@ The `params` argument sets pipeline parameters. The `output` argument accepts an
     OmniIngest reads `Settings` once per process. Set environment variables before the first import of `omni_ingest`.
 
 
+## Tracing with Langfuse
+
+OmniIngest does not set up tracing. The host app does all setup. OmniIngest only tags model calls.
+
+The host app must do these steps:
+
+1. Install Langfuse. The command `pip install omni-ingest[langfuse]` installs `langfuse>=3.9,<6`.
+2. Create the Langfuse client.
+3. Call `Agent.instrument_all(settings)` and `Embedder.instrument_all(settings)` once at startup. Use `settings = InstrumentationSettings(include_content=...)`.
+
+The host app chooses the destination. Set `LANGFUSE_BASE_URL` or `LANGFUSE_HOST` to send traces to your own Langfuse server. The default is Langfuse cloud (`https://cloud.langfuse.com`). The host app also chooses whether traces record prompt and page content. Set `include_content=False` to keep content out of traces.
+
+Put the variables in the process environment. Or pass them to the Langfuse client in code. The Langfuse SDK reads only the process environment. A `.env` file does not reach it, because OmniIngest loads `.env` into its own settings and not into the process environment.
+
+```python
+from langfuse import Langfuse
+from pydantic_ai import Agent, InstrumentationSettings
+from pydantic_ai.embeddings import Embedder
+
+Langfuse(public_key="pk-...", secret_key="sk-...", base_url="https://langfuse.example.com")
+settings = InstrumentationSettings(include_content=False)
+Agent.instrument_all(settings)
+Embedder.instrument_all(settings)
+```
+
+OmniIngest tags each model call with three values:
+
+- The Langfuse session. This is `ctx.metadata["trace_session"]`, or the run ID if you do not set it.
+- The step name.
+- The `page` of the extract item.
+
+The tags do nothing when Langfuse is not installed. They also do nothing when the host app did not set up Langfuse.
+
+OmniIngest does not trace these calls:
+
+- Translator calls and speech-to-text calls that use the OpenAI client directly.
+- Mistral and Sarvam OCR calls.
+
 ## PDF handling
 
 The PDF code lives in `omni_ingest/pdf.py`. It uses three libraries:
