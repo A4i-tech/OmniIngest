@@ -437,29 +437,42 @@ async def _decode_codes(fmt, text):
 
     png = io.BytesIO()
     Image.fromarray(numpy.array(zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(text, fmt)))).save(png, format="PNG")
-    figure = KnowledgeItem(content=ByteContent.from_bytes(png.getvalue(), content_type="image/png"), metadata={"kind": "image"})
-    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=[figure])
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"page", content_type="text/markdown"), metadata={"page": 1})
+    figure = KnowledgeItem(content=ByteContent.from_bytes(png.getvalue(), content_type="image/png"), metadata={"kind": "image", "parent_id": str(page.id)})
+    block = {"id": "b1", "type": "figure", "text": "", "image_id": str(figure.id), "review_needed": False, "review_reason": ""}
+    page.metadata["remediation"] = {"blocks": [block], "removed_artifacts": []}
+    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=[page, figure])
     await DecodeCodesAgent().run(ctx)
-    return figure.metadata["accessibility"]
+    return page, figure, ctx
 
 
-async def test_decode_codes_uses_only_the_link_as_a_qr_figure_alt_text():
+async def test_decode_codes_replaces_a_qr_only_figure_with_its_link_as_text():
     import zxingcpp
 
-    access = await _decode_codes(zxingcpp.BarcodeFormat.QRCode, "https://example.org/a?id=1")
-    assert access == {"alt_text": "https://example.org/a?id=1", "review_needed": False, "review_reason": ""}
+    page, figure, ctx = await _decode_codes(zxingcpp.BarcodeFormat.QRCode, "https://example.org/a?id=1")
+
+    assert ctx.items == [page]
+    assert page.metadata["remediation"]["blocks"] == [
+        {"id": "b1", "type": "paragraph", "text": "https://example.org/a?id=1", "image_id": "", "review_needed": False, "review_reason": ""}
+    ]
 
 
 async def test_decode_codes_labels_an_ean13_that_starts_with_978_as_an_isbn():
     import zxingcpp
 
-    assert (await _decode_codes(zxingcpp.BarcodeFormat.EAN13, "9780786838653"))["alt_text"] == "ISBN: 9780786838653"
+    page, figure, ctx = await _decode_codes(zxingcpp.BarcodeFormat.EAN13, "9780786838653")
+
+    assert ctx.items == [page, figure]
+    assert figure.metadata["accessibility"]["alt_text"] == "ISBN: 9780786838653"
+    assert page.metadata["remediation"]["blocks"][0]["type"] == "figure"
 
 
 async def test_decode_codes_names_any_other_format_by_its_format():
     import zxingcpp
 
-    assert (await _decode_codes(zxingcpp.BarcodeFormat.DataMatrix, "LOT 42"))["alt_text"] == "DataMatrix: LOT 42"
+    _, figure, _ = await _decode_codes(zxingcpp.BarcodeFormat.DataMatrix, "LOT 42")
+
+    assert figure.metadata["accessibility"]["alt_text"] == "DataMatrix: LOT 42"
 
 
 def _pdf_with_images(boxes, width=600, height=800):

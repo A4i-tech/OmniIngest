@@ -138,7 +138,7 @@ class DropTextFiguresAgent(BaseModel, Step):
 
 
 class DecodeCodesAgent(Step):
-    """Read QR codes and barcodes in figures into accessibility alt text. Needs the `codes` extra."""
+    """Replace a figure that holds only QR codes with their links as text, and use other codes as figure alt text. Needs the `codes` extra."""
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         try:
@@ -147,11 +147,23 @@ class DecodeCodesAgent(Step):
             raise RuntimeError("decode_codes requires the optional zxing-cpp package. Install it with `pip install omni-ingest[codes]`.") from e
         from PIL import Image
 
+        pages = {str(item.id): item for item in ctx.items}
+        removed = set()
         for item in ctx.items:
             if item.metadata.get("kind") != "image":
                 continue
+            codes = zxingcpp.read_barcodes(Image.open(io.BytesIO(await item.content.read(ctx))))
+            if codes and all(code.format == zxingcpp.BarcodeFormat.QRCode for code in codes):
+                links = "\n".join(code.text for code in codes)
+                remediation = pages[item.metadata["parent_id"]].metadata["remediation"]
+                remediation["blocks"] = [
+                    {**block, "type": "paragraph", "text": "\n".join(filter(None, [block["text"], links])), "image_id": ""} if block["image_id"] == str(item.id) else block
+                    for block in remediation["blocks"]
+                ]
+                removed.add(item.id)
+                continue
             lines = []
-            for code in zxingcpp.read_barcodes(Image.open(io.BytesIO(await item.content.read(ctx)))):
+            for code in codes:
                 if code.format == zxingcpp.BarcodeFormat.QRCode:
                     lines.append(code.text)
                 elif code.format == zxingcpp.BarcodeFormat.EAN13 and code.text.startswith(("978", "979")):
@@ -160,4 +172,5 @@ class DecodeCodesAgent(Step):
                     lines.append(f"{code.format.name}: {code.text}")
             if lines:
                 item.metadata["accessibility"] = {"alt_text": "\n".join(lines), "review_needed": False, "review_reason": ""}
+        ctx.items = [item for item in ctx.items if item.id not in removed]
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items)
