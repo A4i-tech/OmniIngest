@@ -153,12 +153,11 @@ class DecodeCodesAgent(Step):
             lines = []
             for code in zxingcpp.read_barcodes(Image.open(io.BytesIO(await item.content.read(ctx)))):
                 if code.format == zxingcpp.BarcodeFormat.QRCode:
-                    kind = "QR code"
+                    lines.append(code.text)
                 elif code.format == zxingcpp.BarcodeFormat.EAN13 and code.text.startswith(("978", "979")):
-                    kind = "ISBN"
+                    lines.append(f"ISBN: {code.text}")
                 else:
-                    kind = code.format.name
-                lines.append(f"{kind}: {code.text}")
+                    lines.append(f"{code.format.name}: {code.text}")
             if lines:
                 item.metadata["accessibility"] = {"alt_text": "\n".join(lines), "review_needed": False, "review_reason": ""}
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items)

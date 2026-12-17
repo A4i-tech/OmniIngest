@@ -443,11 +443,11 @@ async def _decode_codes(fmt, text):
     return figure.metadata["accessibility"]
 
 
-async def test_decode_codes_replaces_a_qr_figure_alt_text_with_its_url():
+async def test_decode_codes_uses_only_the_link_as_a_qr_figure_alt_text():
     import zxingcpp
 
     access = await _decode_codes(zxingcpp.BarcodeFormat.QRCode, "https://example.org/a?id=1")
-    assert access == {"alt_text": "QR code: https://example.org/a?id=1", "review_needed": False, "review_reason": ""}
+    assert access == {"alt_text": "https://example.org/a?id=1", "review_needed": False, "review_reason": ""}
 
 
 async def test_decode_codes_labels_an_ean13_that_starts_with_978_as_an_isbn():

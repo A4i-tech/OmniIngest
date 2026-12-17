@@ -531,7 +531,7 @@ These steps split OCR pages into blocks, apply a per-block decision, and keep fi
 | `drop_text_figures` | Drops a figure that contains a smaller figure, or whose OCR text only repeats the page text. Config: `engine`, the OCR engine to read the crops | figures with `figure_kind.kind` of `text_only` or `picture` | `dropped_figures` on the page, trimmed `recovered_figures` |
 | `parse_page` | Cuts the page markdown into ordered blocks: paragraph, heading, figure, table, list | page markdown | `blocks`, each with `id`, `type`, `text` and type-specific fields |
 | `build_page` | Applies `keep`, `drop` or `flag` per block, moves labels into their figures, and merges boxed blocks into one table. Fails if a decision names an unknown block, a kept block is out of source order, or a figure marker has no block | `blocks`, `decisions` (`id`, `action`, `reason`, `label_of`, `box_of`), `recovered_figures` | `remediation.blocks`, `remediation.removed_artifacts`, `verified` |
-| `decode_codes` | Reads QR codes and barcodes in figures and uses what they hold as the figure alt text. Needs `pip install omni-ingest[codes]` | figure items | `accessibility.alt_text` |
+| `decode_codes` | Reads QR codes and barcodes in figures and uses what they hold as the figure alt text. A QR code's alt text is just its link; other codes are prefixed with their type, such as `ISBN:`. Needs `pip install omni-ingest[codes]` | figure items | `accessibility.alt_text` |
 
 A typical order is `page_chunking`, `page_image`, `ocr`, `recover_figures`, an `extract` that classifies each figure, `drop_text_figures`, `parse_page`, an `extract` that writes `decisions`, then `build_page` and `decode_codes`.
 
