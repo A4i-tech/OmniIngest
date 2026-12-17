@@ -68,6 +68,11 @@ def _item_from_doc(doc: ItemDoc) -> KnowledgeItem:
     )
 
 
+def _item_with_metadata(item: KnowledgeItem, doc: ItemDoc) -> KnowledgeItem:
+    item.metadata = doc.metadata
+    return item
+
+
 async def _content(item: KnowledgeItem, ctx: IngestionContext) -> str | BinaryContent:
     content_type = await item.content.content_type(ctx)
     return await item.content.decode(ctx) if content_type.startswith("text/") else BinaryContent(data=await item.content.read(ctx), media_type=content_type)
@@ -215,7 +220,7 @@ class TransformAgent(BaseModel, Step):
             return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"update": self.update})
         source = {item.id: item for item in ctx.items}
         count = len(ctx.items)
-        ctx.items = [source[doc.id] if doc.text is None else _item_from_doc(doc) for doc in result.items]
+        ctx.items = [_item_with_metadata(source[doc.id], doc) if doc.text is None else _item_from_doc(doc) for doc in result.items]
         if not ctx.items:
             return StepResult(status=StepStatus.SKIPPED, error="Transform produced no items", metadata={"items_in": count, "items_out": 0})
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"update": self.update, "items_in": count, "items_out": len(ctx.items)})

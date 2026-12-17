@@ -277,6 +277,20 @@ async def test_transform_agent_emits_items():
 
 
 @pytest.mark.asyncio
+async def test_transform_agent_keeps_metadata_changes_on_an_item_without_text():
+    agent = TransformAgent(value=".items |= map(.metadata.note = \"changed\")", update=["items"])
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"\x89PNG", content_type="image/png"), metadata={"note": "original"})]
+    original = ctx.items[0]
+
+    result = await agent.run(ctx)
+
+    assert result.status == StepStatus.SUCCESS
+    assert ctx.items[0] is original
+    assert ctx.items[0].metadata == {"note": "changed"}
+
+
+@pytest.mark.asyncio
 async def test_transform_agent_maps_nested_metadata():
     agent = TransformAgent(
         value=r"""

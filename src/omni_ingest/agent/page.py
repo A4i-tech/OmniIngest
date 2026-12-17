@@ -106,6 +106,13 @@ def box_text(block: dict[str, Any]) -> str:
     return " ".join(str(block["text"]).split())
 
 
+def colour_reasons(block: dict[str, Any], decision: dict[str, Any]) -> list[str]:
+    if block["type"] == "figure" or decision["colour_use"] not in ("pointer", "key"):
+        return []
+    suggestion = f"; suggested wording: {decision['colour_hint']}" if decision["colour_hint"] else ""
+    return [f"colour used as a {decision['colour_use']}{suggestion}"]
+
+
 class BuildPageAgent(BaseModel, Step):
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         for item in ctx.items:
@@ -126,18 +133,22 @@ class BuildPageAgent(BaseModel, Step):
             figure_ids = {block["id"] for block in blocks if block["type"] == "figure"}
             labels: dict[str, list[str]] = {}
             label_flags: dict[str, list[str]] = {}
+            label_ignored: dict[str, str] = {}
             for block in blocks:
                 decision = decisions_by_id[block["id"]]
                 if target := decision["label_of"]:
-                    if target not in figure_ids:
-                        raise RuntimeError(f"Page {page}: block {block['id']} labels {target!r}, which is not a figure block")
+                    if target not in {candidate["id"] for candidate in blocks}:
+                        raise RuntimeError(f"Page {page}: block {block['id']} labels {target!r}, which is not a block on the page")
                     if decision["action"] == "drop":
-                        raise RuntimeError(f"Page {page}: block {block['id']} labels figure {target!r} but is dropped")
-                    if block["type"] not in ("paragraph", "heading"):
-                        raise RuntimeError(f"Page {page}: block {block['id']} is a {block['type']} and cannot label figure {target!r}")
-                    labels.setdefault(target, []).append(block["text"])
-                    if decision["action"] == "flag":
-                        label_flags.setdefault(target, []).append(decision["reason"])
+                        continue
+                    if target not in figure_ids:
+                        label_ignored[block["id"]] = f"label ignored: {target} is not a figure block"
+                    elif block["type"] not in ("paragraph", "heading"):
+                        label_ignored[block["id"]] = f"label ignored: a {block['type']} cannot label a figure"
+                    else:
+                        labels.setdefault(target, []).append(block["text"])
+                        if decision["action"] == "flag":
+                            label_flags.setdefault(target, []).append(decision["reason"])
             order = {block["id"]: index for index, block in enumerate(blocks)}
             boxes: dict[str, list[dict[str, Any]]] = {}
             box_flags: dict[str, list[str]] = {}
@@ -163,6 +174,7 @@ class BuildPageAgent(BaseModel, Step):
                         boxes.setdefault(title, []).append(block)
                         if decision["action"] == "flag":
                             box_flags.setdefault(title, []).append(decision["reason"])
+                        box_flags.setdefault(title, []).extend(colour_reasons(block, decision))
             for title, members in list(boxes.items()):
                 member_ids = {member["id"] for member in members}
                 if any(block["id"] not in member_ids for block in blocks[order[title] + 1 : order[members[-1]["id"]]]):
@@ -181,6 +193,8 @@ class BuildPageAgent(BaseModel, Step):
                     for string in [block["text"], *block["items"], *block["header"], *(c for row in block["rows"] for c in row)]
                 ]
                 if decision["action"] == "drop":
+                    if block["type"] == "figure" and block["image_id"] not in item.metadata["recovered_figures"]:
+                        raise RuntimeError(f"Page {page}: block {block['id']} is a figure the OCR returned and cannot be dropped")
                     removed.append({"kind": decision["reason"], "value": "\n".join(strings)})
                     continue
                 for string in strings:
@@ -190,7 +204,7 @@ class BuildPageAgent(BaseModel, Step):
                     if found < 0:
                         raise RuntimeError(f"Page {page}: block {block['id']} text is not in the OCR text: {string!r}")
                     position = found + len(string)
-                if decision["label_of"] or (decision["box_of"] and block["id"] not in ignored):
+                if (decision["label_of"] and block["id"] not in label_ignored) or (decision["box_of"] and block["id"] not in ignored):
                     continue
                 if members := [member for member in boxes.get(block["id"], []) if decisions_by_id[member["id"]]["action"] != "drop"]:
                     block = {
@@ -202,8 +216,10 @@ class BuildPageAgent(BaseModel, Step):
                     }
                 reasons = [
                     *([decision["reason"]] if decision["action"] == "flag" else []),
+                    *colour_reasons(block, decision),
                     *label_flags.get(block["id"], []),
                     *([ignored[block["id"]]] if block["id"] in ignored else []),
+                    *([label_ignored[block["id"]]] if block["id"] in label_ignored else []),
                     *box_flags.get(block["id"], []),
                     *(["figure recovered from the PDF, check its place"] if block["image_id"] in item.metadata["recovered_figures"] else []),
                 ]
@@ -215,12 +231,38 @@ class BuildPageAgent(BaseModel, Step):
                         "review_reason": "; ".join(reasons),
                     }
                 )
+            moves = {block["id"]: decisions_by_id[block["id"]]["after_of"] for block in blocks if decisions_by_id[block["id"]]["after_of"]}
+            if unknown := sorted(set(moves.values()) - set(order) - {"start"}):
+                raise RuntimeError(f"Page {page}: blocks move after unknown block ids {unknown}")
+            placed: Counter[str] = Counter()
+            for block_id, target in moves.items():
+                moving = next((candidate for candidate in kept if candidate["id"] == block_id), None)
+                if moving is None:
+                    continue
+                if target == block_id:
+                    problem = "a block cannot follow itself"
+                elif moving["image_id"] not in item.metadata["recovered_figures"]:
+                    problem = "only a figure recovered from the PDF can move"
+                elif target != "start" and target not in {candidate["id"] for candidate in kept}:
+                    problem = "the block it should follow is not on the page"
+                else:
+                    problem = ""
+                if problem:
+                    moving["review_needed"] = True
+                    moving["review_reason"] = "; ".join(filter(None, [moving["review_reason"], f"move ignored: {problem}"]))
+                    continue
+                kept.remove(moving)
+                anchor = -1 if target == "start" else next(index for index, candidate in enumerate(kept) if candidate["id"] == target)
+                kept.insert(anchor + 1 + placed[target], moving)
+                placed[target] += 1
             markers = Counter(MARKER.findall(text))
-            figures = Counter(block["image_id"] for block in kept if block["type"] == "figure")
+            dropped_ids = {block["image_id"] for block in blocks if block["type"] == "figure" and decisions_by_id[block["id"]]["action"] == "drop"}
+            figures = Counter(block["image_id"] for block in kept if block["type"] == "figure") + Counter(dropped_ids)
             if markers != figures:
                 raise RuntimeError(
                     f"Page {page}: figure markers {dict(markers)} do not match kept figure blocks {dict(figures)}"
                 )
+            ctx.items = [candidate for candidate in ctx.items if str(candidate.id) not in dropped_ids]
             item.metadata["remediation"] = {"blocks": kept, "removed_artifacts": removed}
             item.metadata["verified"] = {"corrections": []}
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items)

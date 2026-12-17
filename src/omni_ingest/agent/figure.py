@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import io
+import re
 import string
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
@@ -67,6 +68,9 @@ class RecoverFiguresAgent(Step):
 
 
 MIN_SHARE = 0.7
+TOP_SHARE = 0.25
+IMAGE_REFERENCE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+QR_SHARE = 0.3
 PUNCTUATION = string.punctuation + "“”‘’—–•"
 
 
@@ -79,6 +83,28 @@ def points(figure) -> tuple[float, float, float, float]:
         return tuple(figure.metadata["bbox"])
     scale = 72 / figure.metadata["page_dimensions"]["dpi"]
     return tuple(value * scale for value in figure.metadata["bbox"])
+
+
+def read_codes(data: bytes) -> tuple[Any, list[Any]]:
+    try:
+        import zxingcpp
+    except ImportError as e:
+        raise RuntimeError("This step requires the optional zxing-cpp package. Install it with `pip install omni-ingest[codes]`.") from e
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(data))
+    return image, zxingcpp.read_barcodes(image)
+
+
+def repeats_less(part: str, page_words: set[str]) -> bool:
+    found = words(part)
+    return bool(found) and sum(word in page_words for word in found) < MIN_SHARE * len(found)
+
+
+async def starts_page(ctx: IngestionContext[ResolvedResource], page: KnowledgeItem, figure: KnowledgeItem) -> bool:
+    copy = next(item for item in ctx.items if item.metadata.get("kind") == "page_image" and item.metadata["page_item_id"] == str(page.id))
+    with Pdf.open(await copy.content.read(ctx)) as pdf:
+        return float(figure.metadata["bbox"][1]) < TOP_SHARE * pdf.page(0).rect[3]
 
 
 class DropTextFiguresAgent(BaseModel, Step):
@@ -109,7 +135,8 @@ class DropTextFiguresAgent(BaseModel, Step):
             if item.metadata.get("kind") == "image"
             and item.metadata["parent_id"] == str(page.id)
             and item.id not in dropped
-            and item.metadata["figure_kind"]["kind"] == "text_only"
+            and (item.metadata["figure_kind"]["kind"] == "text_only" or item.metadata.get("source") == "pdf")
+            and not read_codes(await item.content.read(ctx))[1]
         ]
         by_content = {id(item.content): (page, item) for page, item in remaining}
         ocr = ctx.ocr_factory(self.engine, OcrBuilderParams(ctx=ctx, format=OcrOutputFormat.MARKDOWN, concurrency=4))
@@ -119,16 +146,30 @@ class DropTextFiguresAgent(BaseModel, Step):
                 yield item.content
 
         page_words = {page.id: set(words(await page.content.decode(ctx))) for page in pages}
+        converted = {}
         async for source, changed in ocr(contents()):
             page, item = by_content[id(source)]
-            crop = words((await changed.read(ctx)).decode())
-            if crop and sum(word in page_words[page.id] for word in crop) >= MIN_SHARE * len(crop):
+            crop_text = IMAGE_REFERENCE.sub("", (await changed.read(ctx)).decode())
+            crop = words(crop_text)
+            new_parts = [part.strip() for part in re.split(r"\n\s*\n", crop_text) if repeats_less(part, page_words[page.id])]
+            if crop and not new_parts:
                 dropped[item.id] = (page, "only repeats the page text")
+            elif crop and item.metadata["figure_kind"]["kind"] == "text_only":
+                dropped[item.id] = (page, "text on a decorative background, written as text")
+                converted[item.id] = (item, "\n\n".join(new_parts))
 
         for page in pages:
             page.metadata["dropped_figures"] = [{"id": str(figure_id), "reason": reason} for figure_id, (owner, reason) in dropped.items() if owner is page]
             page.metadata["recovered_figures"] = [figure_id for figure_id in page.metadata["recovered_figures"] if figure_id not in {str(i) for i in dropped}]
             text = await page.content.decode(ctx)
+            for figure_id, (figure, crop_text) in converted.items():
+                if dropped[figure_id][0] is not page:
+                    continue
+                marker = f'<image id="{figure_id}"/>'
+                if figure.metadata.get("source") == "pdf" and await starts_page(ctx, page, figure):
+                    text = f"{crop_text}\n\n{text.replace(marker, '')}"
+                else:
+                    text = text.replace(marker, crop_text)
             for figure_id in dropped:
                 text = text.replace(f'<image id="{figure_id}"/>', "")
             if text != await page.content.decode(ctx):
@@ -141,32 +182,35 @@ class DecodeCodesAgent(Step):
     """Replace a figure that holds only QR codes with their links as text, and use other codes as figure alt text. Needs the `codes` extra."""
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
-        try:
-            import zxingcpp
-        except ImportError as e:
-            raise RuntimeError("decode_codes requires the optional zxing-cpp package. Install it with `pip install omni-ingest[codes]`.") from e
-        from PIL import Image
-
         pages = {str(item.id): item for item in ctx.items}
         removed = set()
         for item in ctx.items:
             if item.metadata.get("kind") != "image":
                 continue
-            codes = zxingcpp.read_barcodes(Image.open(io.BytesIO(await item.content.read(ctx))))
-            if codes and all(code.format == zxingcpp.BarcodeFormat.QRCode for code in codes):
+            image, codes = read_codes(await item.content.read(ctx))
+            if codes and all(code.format.name == "QRCode" for code in codes):
                 links = "\n".join(code.text for code in codes)
+                corners = [(corner.x, corner.y) for code in codes for corner in (code.position.top_left, code.position.bottom_right)]
+                covered = (max(x for x, _ in corners) - min(x for x, _ in corners)) * (max(y for _, y in corners) - min(y for _, y in corners))
+                alone = covered >= QR_SHARE * image.width * image.height
                 remediation = pages[item.metadata["parent_id"]].metadata["remediation"]
-                remediation["blocks"] = [
-                    {**block, "type": "paragraph", "text": "\n".join(filter(None, [block["text"], links])), "image_id": ""} if block["image_id"] == str(item.id) else block
-                    for block in remediation["blocks"]
-                ]
-                removed.add(item.id)
+                blocks = []
+                for block in remediation["blocks"]:
+                    if block["image_id"] != str(item.id):
+                        blocks.append(block)
+                    elif alone:
+                        blocks.append({**block, "type": "paragraph", "text": "\n".join(filter(None, [block["text"], links])), "image_id": ""})
+                    else:
+                        blocks += [block, {**block, "id": f"{block['id']}-link", "type": "paragraph", "text": links, "image_id": "", "review_needed": False, "review_reason": ""}]
+                remediation["blocks"] = blocks
+                if alone:
+                    removed.add(item.id)
                 continue
             lines = []
             for code in codes:
-                if code.format == zxingcpp.BarcodeFormat.QRCode:
+                if code.format.name == "QRCode":
                     lines.append(code.text)
-                elif code.format == zxingcpp.BarcodeFormat.EAN13 and code.text.startswith(("978", "979")):
+                elif code.format.name == "EAN13" and code.text.startswith(("978", "979")):
                     lines.append(f"ISBN: {code.text}")
                 else:
                     lines.append(f"{code.format.name}: {code.text}")

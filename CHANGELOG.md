@@ -12,6 +12,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ### Fixed
 
 - `extract` no longer fails with `KeyError: 'metadata'` when its `foreach` selects documents that are not items.
+- `transform` now keeps metadata changes on an item that has no text, such as an image. They were dropped before.
 
 ## [2.0.1] - 2026-11-26
 
