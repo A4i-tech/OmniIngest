@@ -115,6 +115,7 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-env>=1.6.0",
     "html5lib>=1.1",
+    "zxing-cpp>=2.2",
 ]
 
 [tool.ruff]

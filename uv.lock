@@ -3952,6 +3952,7 @@ dev = [
     { name = "ruff" },
     { name = "types-jsonschema" },
     { name = "types-pyyaml" },
+    { name = "zxing-cpp" },
 ]
 
 [package.metadata]
@@ -4026,6 +4027,7 @@ dev = [
     { name = "ruff", specifier = ">=0.15.17" },
     { name = "types-jsonschema", specifier = ">=4.26.0.20260518" },
     { name = "types-pyyaml", specifier = ">=6.0.12.20260518" },
+    { name = "zxing-cpp", specifier = ">=2.2" },
 ]
 
 [[package]]
