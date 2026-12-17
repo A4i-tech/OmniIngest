@@ -624,3 +624,17 @@ async def test_drop_text_figures_keeps_a_figure_when_only_some_words_repeat():
     )
 
     assert kept == ["mixed"]
+
+
+async def test_decode_codes_names_the_codes_extra_when_zxing_cpp_is_missing(monkeypatch):
+    import sys
+
+    from omni_ingest.agent.figure import DecodeCodesAgent
+    from omni_ingest.core.model import ByteContent, ResolvedResource
+    from omni_ingest.core.pipeline import IngestionContext
+
+    monkeypatch.setitem(sys.modules, "zxingcpp", None)
+    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=[])
+
+    with pytest.raises(RuntimeError, match=r"omni-ingest\[codes\]"):
+        await DecodeCodesAgent().run(ctx)

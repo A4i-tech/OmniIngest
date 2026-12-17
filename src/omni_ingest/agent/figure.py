@@ -141,7 +141,10 @@ class DecodeCodesAgent(Step):
     """Read QR codes and barcodes in figures into accessibility alt text. Needs the `codes` extra."""
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
-        import zxingcpp
+        try:
+            import zxingcpp
+        except ImportError as e:
+            raise RuntimeError("decode_codes requires the optional zxing-cpp package. Install it with `pip install omni-ingest[codes]`.") from e
         from PIL import Image
 
         for item in ctx.items:
