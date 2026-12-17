@@ -186,7 +186,7 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
                     content.append("This is the final item. You can no longer call this tool.")
                 return [*content, await _content(item, ingestion_ctx)]
 
-            page = item_doc["metadata"].get("page")
+            page = item_doc["metadata"].get("page") if "id" in item_doc else None
             async with agent:
                 with trace_scope(page=page):
                     res = await agent.run(user_prompt, deps=ExtractAgentDeps(cursor=0, buffered_ids=tuple(item_ids)))

@@ -106,6 +106,24 @@ async def test_extract_agent_jq_foreach_and_input(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_extract_agent_foreach_document_without_id_or_metadata(monkeypatch):
+    agent = ExtractAgent(
+        foreach='{text: ([.items[].text] | join(" "))}',
+        input=".text",
+        path=".metadata.profile",
+        prompt="Profile the book.",
+        schema={"type": "string"},
+    )
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"))]
+    use_test_model(agent, "profiled", monkeypatch)
+
+    await agent.run(ctx)
+
+    assert ctx.metadata["profile"] == "profiled"
+
+
+@pytest.mark.asyncio
 async def test_extract_agent_document_scope(monkeypatch):
     agent = ExtractAgent(
         foreach=".",

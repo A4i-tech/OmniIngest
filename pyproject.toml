@@ -57,6 +57,7 @@ omni-ingest = "omni_ingest.cli:main"
 
 [project.optional-dependencies]
 anthropic = ["pydantic-ai-slim[anthropic]>=2.0.0"]
+codes = ["zxing-cpp>=2.2"]
 braille = ["liblouis>=3.38.0; sys_platform == 'linux' or sys_platform == 'win32'"]
 bedrock = ["pydantic-ai-slim[bedrock]>=2.0.0"]
 cohere = ["pydantic-ai-slim[cohere]>=2.0.0"]
