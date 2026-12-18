@@ -17,7 +17,7 @@ from ..core.config import settings
 from ..core.content import image_marker
 from ..core.model import ByteContent, JqExpression, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import Figure, OcrBuilderParams, OcrOutputFormat
-from ..pdf import PDFIUM, Pdf, area, intersect, rasterize
+from ..pdf import PDFIUM, Pdf, area, intersect, rasterize, visible_regions
 
 
 class ImageExtractionAgent(BaseModel, Step):
@@ -81,12 +81,7 @@ class ImageExtractionAgent(BaseModel, Step):
                     regions.extend(rect for rect in page.drawing_clusters() if not any(area(intersect(rect, table)) >= area(rect) * 0.8 for table in tables))
 
                 seen: dict[bytes, uuid.UUID] = {}
-                for rect in regions:
-                    rect = intersect(rect, page.rect)
-                    rect_area, page_area = area(rect), area(page.rect)
-                    if rect_area < page_area * 0.001 or rect_area > page_area * 0.8:
-                        continue
-
+                for rect in visible_regions(page, regions):
                     rect = intersect((rect[0] - self.padding, rect[1] - self.padding, rect[2] + self.padding, rect[3] + self.padding), page.rect)
                     content = page.render_png(rect, self.dpi)
                     duplicate = self.deduplicate and content in seen
@@ -100,7 +95,7 @@ class ImageExtractionAgent(BaseModel, Step):
                     if duplicate:
                         continue
 
-                    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect]}
+                    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "source": "pdf"}
                     extracted.append(KnowledgeItem(id=id, content=ByteContent.from_bytes(content, content_type="image/png", content_encoding="binary"), tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata))
 
             if self.mode != "preserve":

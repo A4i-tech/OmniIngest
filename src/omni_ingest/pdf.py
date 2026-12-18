@@ -25,6 +25,16 @@ def intersect(a: Rect, b: Rect) -> Rect:
 def area(r: Rect) -> float:
     return max(r[2] - r[0], 0) * max(r[3] - r[1], 0)
 
+
+MIN_REGION_SHARE = 0.001
+MAX_REGION_SHARE = 0.8
+
+
+def visible_regions(page: Page, regions: Iterable[Rect], *, clip: bool = True) -> list[Rect]:
+    page_area = area(page.rect)
+    shaped = [intersect(region, page.rect) if clip else region for region in regions]
+    return [region for region in shaped if MIN_REGION_SHARE * page_area <= area(region) <= MAX_REGION_SHARE * page_area]
+
 PDFIUM = ThreadPoolExecutor(max_workers=1)  # PDFium is not thread-safe, even across documents
 
 _PNG_MODES = {"1", "L", "LA", "P", "RGB", "RGBA"}

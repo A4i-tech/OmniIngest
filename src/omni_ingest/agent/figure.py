@@ -21,12 +21,10 @@ from ..core.config import settings
 from ..core.content import image_marker, markdown_content, page_items, page_text, replace_marker
 from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import OcrBuilderParams, OcrOutputFormat
-from ..pdf import PDFIUM, Pdf, Rect, area, intersect
+from ..pdf import PDFIUM, Pdf, Rect, area, intersect, visible_regions
 from .page import page_copies
 
 DPI = 240
-MIN_PAGE_SHARE = 0.001
-MAX_PAGE_SHARE = 0.8
 COVERED_SHARE = 0.5
 CODE_READ_TIMEOUT = 30
 TOP_SHARE = 0.25
@@ -39,33 +37,34 @@ def _words(text: str) -> list[str]:
     return [word for word in (token.strip(PUNCTUATION) for token in text.lower().split()) if word]
 
 
-def _points(figure: KnowledgeItem) -> Rect:
+def _points(figure: KnowledgeItem, page_width: float | None = None) -> Rect:
     where = f"Figure {figure.id} on page {figure.metadata.get('page')}"
     bbox = figure.metadata.get("bbox")
     if not bbox:
         raise RuntimeError(f"{where} has no bbox. This step needs an OCR engine that returns figure positions.")
     x0, y0, x1, y1 = bbox
-    if dimensions := figure.metadata.get("page_dimensions"):
-        scale = 72 / dimensions["dpi"]
-        return (x0 * scale, y0 * scale, x1 * scale, y1 * scale)
-    if figure.metadata.get("source") in (None, "pdf"):
+    if figure.metadata.get("source") == "pdf":
         return (x0, y0, x1, y1)
-    raise RuntimeError(f"{where} has no page_dimensions. This step needs an OCR engine that returns the page size.")
+    key = "width" if page_width else "dpi"
+    dimensions = figure.metadata.get("page_dimensions") or {}
+    if not dimensions.get(key):
+        raise RuntimeError(f"{where} has no page_dimensions.{key}. This step needs an OCR engine that returns the page size.")
+    scale = page_width / dimensions["width"] if page_width else 72 / dimensions["dpi"]
+    return (x0 * scale, y0 * scale, x1 * scale, y1 * scale)
 
 
 def _figures_of(ctx: IngestionContext[ResolvedResource], page: KnowledgeItem) -> list[KnowledgeItem]:
     return [item for item in ctx.items if item.metadata.get("kind") == "image" and item.metadata.get("parent_id") == str(page.id)]
 
 
-def _recover(data: bytes, covered: list[Rect]) -> list[tuple[Rect, bytes]]:
+def _recover(data: bytes, figures: list[KnowledgeItem]) -> list[tuple[Rect, bytes]]:
     with Pdf.open(data) as pdf:
         pdf_page = pdf.page(0)
-        page_area = area(pdf_page.rect)
+        covered = [_points(figure, pdf_page.rect[2]) for figure in figures]
         return [
             (box, pdf_page.render_png(box, DPI))
-            for box in sorted(pdf_page.image_boxes(), key=lambda b: (b[1], b[0]))
-            if MIN_PAGE_SHARE * page_area <= area(box) <= MAX_PAGE_SHARE * page_area
-            and not any(area(intersect(box, c)) > COVERED_SHARE * area(box) for c in covered)
+            for box in sorted(visible_regions(pdf_page, pdf_page.image_boxes(), clip=False), key=lambda b: (b[1], b[0]))
+            if not any(area(intersect(box, c)) > COVERED_SHARE * area(box) for c in covered)
         ]
 
 
@@ -106,11 +105,10 @@ class RecoverFiguresAgent(BaseModel, Step):
         pages = page_items(ctx)
         copies = page_copies(ctx)
         added = []
+        updates = []
         ctx.progress(0, len(pages), "recovering figures")
         for done, page in enumerate(pages, 1):
-            copy = copies[str(page.id)]
-            covered = [_points(figure) for figure in _figures_of(ctx, page)]
-            found = await asyncio.get_running_loop().run_in_executor(PDFIUM, _recover, await copy.content.read(ctx), covered)
+            found = await asyncio.get_running_loop().run_in_executor(PDFIUM, _recover, await copies[str(page.id)].content.read(ctx), _figures_of(ctx, page))
             recovered = []
             for box, png in found:
                 figure_id = uuid.uuid4()
@@ -124,11 +122,13 @@ class RecoverFiguresAgent(BaseModel, Step):
                     )
                 )
                 recovered.append(str(figure_id))
-            if recovered:
-                text = await page_text(ctx, page)
-                page.content = markdown_content(page, "\n\n".join([text, *map(image_marker, recovered)]))
-            page.metadata["recovered_figures"] = [*page.metadata.get("recovered_figures", []), *recovered]
+            content = markdown_content(page, "\n\n".join([await page_text(ctx, page), *map(image_marker, recovered)])) if recovered else None
+            updates.append((page, content, recovered))
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
+        for page, content, recovered in updates:
+            if content is not None:
+                page.content = content
+            page.metadata["recovered_figures"] = [*page.metadata.get("recovered_figures", []), *recovered]
         ctx.items = [*ctx.items, *added]
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"recovered": len(added)})
 
@@ -187,10 +187,10 @@ class DropTextFiguresAgent(BaseModel, Step):
         if unread := [str(item.id) for _, item in remaining if item.id not in read]:
             raise RuntimeError(f"The OCR returned no text for figures {unread}.")
 
+        plans = []
         for page in pages:
-            page.metadata["dropped_figures"] = [{"id": str(figure_id), "reason": reason} for figure_id, (owner, reason) in dropped.items() if owner is page]
-            if "recovered_figures" in page.metadata:
-                page.metadata["recovered_figures"] = [figure_id for figure_id in page.metadata["recovered_figures"] if figure_id not in {str(i) for i in dropped}]
+            records = [{"id": str(figure_id), "reason": reason} for figure_id, (owner, reason) in dropped.items() if owner is page]
+            recovered = [figure_id for figure_id in page.metadata["recovered_figures"] if figure_id not in {str(i) for i in dropped}] if "recovered_figures" in page.metadata else None
             original = await page_text(ctx, page)
             text = original
             converted_texts = []
@@ -204,12 +204,17 @@ class DropTextFiguresAgent(BaseModel, Step):
                 else:
                     text = replace_marker(text, figure_id, crop_text)
                 converted_texts.append(crop_text)
-            if converted_texts:
-                page.metadata["converted_texts"] = converted_texts
             for figure_id in dropped:
                 text = replace_marker(text, figure_id)
-            if text != original:
-                page.content = markdown_content(page, text)
+            plans.append((page, records, recovered, converted_texts, markdown_content(page, text) if text != original else None))
+        for page, records, recovered, converted_texts, content in plans:
+            page.metadata["dropped_figures"] = records
+            if recovered is not None:
+                page.metadata["recovered_figures"] = recovered
+            if converted_texts:
+                page.metadata["converted_texts"] = converted_texts
+            if content is not None:
+                page.content = content
         ctx.items = [item for item in ctx.items if item.id not in dropped]
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"dropped": len(dropped), "converted": len(converted)})
 
@@ -222,16 +227,27 @@ class DecodeCodesAgent(BaseModel, Step):
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = {str(item.id): item for item in page_items(ctx)}
         figures = [item for item in ctx.items if item.metadata.get("kind") == "image"]
-        removed = set()
+        decoded = []
         ctx.progress(0, len(figures), "reading codes")
         for done, item in enumerate(figures, 1):
             image, codes = await _read_codes_of(ctx, item)
+            decoded.append((item, image, codes))
             ctx.progress(done, len(figures), f"figure {done}/{len(figures)}")
+        if decoded:
             import zxingcpp
-            if codes and all(code.format == zxingcpp.BarcodeFormat.QRCode for code in codes):
-                parent = pages.get(str(item.metadata.get("parent_id")))
-                if parent is None or "remediation" not in parent.metadata:
-                    raise RuntimeError(f"Figure {item.id} is a QR code, but its page has no remediation blocks. Run build_page before decode_codes.")
+        qr_only = [(item, image, codes) for item, image, codes in decoded if codes and all(code.format == zxingcpp.BarcodeFormat.QRCode for code in codes)]
+        for item, _, _ in qr_only:
+            if item.metadata.get("parent_id") is None:
+                raise RuntimeError(f"Figure {item.id} has no parent_id, so its QR code cannot be put on a page.")
+            parent = pages.get(str(item.metadata["parent_id"]))
+            if parent is None or "remediation" not in parent.metadata:
+                raise RuntimeError(f"Figure {item.id} is a QR code, but its page has no remediation blocks. Run build_page before decode_codes.")
+        blocks_of = {page_id: list(page.metadata["remediation"]["blocks"]) for page_id, page in pages.items() if "remediation" in page.metadata}
+        stripped: dict[str, list[uuid.UUID]] = {}
+        alt_texts = []
+        removed = set()
+        for item, image, codes in decoded:
+            if any(item is figure for figure, _, _ in qr_only):
                 links = "\n".join(code.text for code in codes)
                 corners = [(corner.x, corner.y) for code in codes for corner in (code.position.top_left, code.position.bottom_right)]
                 covered = area((
@@ -241,26 +257,25 @@ class DecodeCodesAgent(BaseModel, Step):
                     max(y for _, y in corners),
                 ))
                 alone = covered >= QR_SHARE * image.width * image.height
-                matched = 0
-                for page in pages.values():
-                    remediation = page.metadata.get("remediation")
-                    if remediation is None:
-                        continue
-                    blocks = []
-                    for block in remediation["blocks"]:
+                matched_pages = []
+                for page_id, blocks in blocks_of.items():
+                    rewritten = []
+                    for block in blocks:
                         if block["image_id"] != str(item.id):
-                            blocks.append(block)
+                            rewritten.append(block)
                             continue
-                        matched += 1
+                        if page_id not in matched_pages:
+                            matched_pages.append(page_id)
                         if alone:
-                            blocks.append({**block, "type": "paragraph", "text": "\n".join(filter(None, [block["text"], links])), "image_id": ""})
+                            rewritten.append({**block, "type": "paragraph", "text": "\n".join(filter(None, [block["text"], links])), "image_id": ""})
                         else:
-                            blocks += [block, {**block, "id": f"{block['id']}-link", "type": "paragraph", "text": links, "image_id": "", "review_needed": False, "review_reason": ""}]
-                    remediation["blocks"] = blocks
-                if matched:
+                            rewritten += [block, {**block, "id": f"{block['id']}-link", "type": "paragraph", "text": links, "image_id": "", "review_needed": False, "review_reason": ""}]
+                    blocks_of[page_id] = rewritten
+                if matched_pages:
                     if alone:
                         removed.add(item.id)
-                        parent.content = markdown_content(parent, replace_marker(await page_text(ctx, parent), item.id))
+                        for page_id in matched_pages:
+                            stripped.setdefault(page_id, []).append(item.id)
                     continue
             lines = []
             for code in codes:
@@ -271,6 +286,18 @@ class DecodeCodesAgent(BaseModel, Step):
                 else:
                     lines.append(f"{code.format.name}: {code.text}")
             if lines:
-                item.metadata["accessibility"] = {"alt_text": "\n".join(lines), "review_needed": False, "review_reason": ""}
+                alt_texts.append((item, {"alt_text": "\n".join(lines), "review_needed": False, "review_reason": ""}))
+        contents = {}
+        for page_id, figure_ids in stripped.items():
+            text = await page_text(ctx, pages[page_id])
+            for figure_id in figure_ids:
+                text = replace_marker(text, figure_id)
+            contents[page_id] = markdown_content(pages[page_id], text)
+        for page_id, blocks in blocks_of.items():
+            pages[page_id].metadata["remediation"]["blocks"] = blocks
+        for page_id, content in contents.items():
+            pages[page_id].content = content
+        for item, alt_text in alt_texts:
+            item.metadata["accessibility"] = alt_text
         ctx.items = [item for item in ctx.items if item.id not in removed]
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"links": len(removed)})

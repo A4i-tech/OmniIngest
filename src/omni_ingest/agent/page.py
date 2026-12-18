@@ -113,6 +113,7 @@ class PageImageAgent(BaseModel, Step):
 class ParsePageAgent(BaseModel, Step):
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
+        parsed = []
         ctx.progress(0, len(pages), "parsing pages")
         for done, item in enumerate(pages, 1):
             groups = []
@@ -167,9 +168,11 @@ class ParsePageAgent(BaseModel, Step):
                         depths.append(len(levels) - 1)
                     block.update(type="list", text="", items=[part[2] for part in parts], markers=[part[1] for part in parts], depths=depths)
                 blocks.append(block)
-            item.metadata["blocks"] = blocks
+            parsed.append((item, blocks))
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
-        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"pages": len(pages), "blocks": sum(len(item.metadata["blocks"]) for item in pages)})
+        for item, blocks in parsed:
+            item.metadata["blocks"] = blocks
+        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"pages": len(pages), "blocks": sum(len(blocks) for _, blocks in parsed)})
 
 
 class BuildPageAgent(BaseModel, Step):
@@ -178,6 +181,7 @@ class BuildPageAgent(BaseModel, Step):
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
         counts = {"kept": 0, "removed": 0}
+        commits = []
         ctx.progress(0, len(pages), "building pages")
         for done, item in enumerate(pages, 1):
             page = item.metadata["page"]
@@ -366,10 +370,13 @@ class BuildPageAgent(BaseModel, Step):
                 raise RuntimeError(
                     f"Page {page}: figure markers {dict(markers)} do not match kept figure blocks {dict(figures)}"
                 )
-            ctx.items = [candidate for candidate in ctx.items if str(candidate.id) not in dropped_ids]
-            item.metadata["remediation"] = Remediation(blocks=kept, removed_artifacts=removed).model_dump()
-            item.metadata["verified"] = Verified().model_dump()
+            commits.append((item, Remediation(blocks=kept, removed_artifacts=removed).model_dump(), dropped_ids))
             counts["kept"] += len(kept)
             counts["removed"] += len(removed)
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
+        for item, remediation, _ in commits:
+            item.metadata["remediation"] = remediation
+            item.metadata["verified"] = Verified().model_dump()
+        gone = {figure_id for _, _, dropped_ids in commits for figure_id in dropped_ids}
+        ctx.items = [candidate for candidate in ctx.items if str(candidate.id) not in gone]
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata=counts)
