@@ -4,15 +4,46 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from typing import TYPE_CHECKING
 from urllib.parse import ParseResult, parse_qs, quote
 
 from pypdf import PdfReader, PdfWriter
 
-from .model import ResolvedResource
+from .model import ByteContent, KnowledgeItem, ResolvedResource
 
 if TYPE_CHECKING:
     from .pipeline import IngestionContext
+
+
+def image_marker(figure_id: object) -> str:
+    return f'<image id="{figure_id}"/>'
+
+
+def replace_marker(text: str, figure_id: object, replacement: str = "") -> str:
+    return re.sub(rf'<image id="{re.escape(str(figure_id))}"\s*/>', lambda _: replacement, text)
+
+
+def markdown_content(page: KnowledgeItem, text: str) -> ByteContent:
+    return ByteContent.from_bytes(text.encode(page.content.encoding), content_type="text/markdown", content_encoding=page.content.encoding)
+
+
+def page_items(ctx: IngestionContext[ResolvedResource]) -> list[KnowledgeItem]:
+    pages = []
+    for item in ctx.items:
+        if item.metadata.get("kind") in ("image", "page_image"):
+            continue
+        if "page" not in item.metadata:
+            raise RuntimeError(f"Item {item.id} has no page number. Page steps need page items.")
+        pages.append(item)
+    return pages
+
+
+async def page_text(ctx: IngestionContext[ResolvedResource], page: KnowledgeItem) -> str:
+    try:
+        return await page.content.decode(ctx)
+    except ValueError as e:
+        raise ValueError(f"Page {page.metadata['page']} ({page.id}): {e}") from e
 
 
 def resource_pages_uri(pages: list[int]) -> str:

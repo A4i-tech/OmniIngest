@@ -14,10 +14,10 @@ if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
 from ..core.config import settings
+from ..core.content import image_marker
 from ..core.model import ByteContent, JqExpression, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import Figure, OcrBuilderParams, OcrOutputFormat
 from ..pdf import PDFIUM, Pdf, area, intersect, rasterize
-from .page import image_marker
 
 
 class ImageExtractionAgent(BaseModel, Step):

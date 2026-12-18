@@ -427,6 +427,8 @@ Markdown output converts WebP images and CMYK JPEG images to PNG. If the convers
 
 All pdfium work runs on one thread. pdfium is not thread-safe, even across documents. The `workers` setting limits how many jobs wait in the queue. It does not run pdfium work in parallel.
 
+`drop_text_figures` and `decode_codes` read QR codes and barcodes. They need the `codes` extra: `pip install omni-ingest[codes]`.
+
 ## Braille (BRF)
 
 Reading `.brf` files and writing `brf:` output use [liblouis](https://github.com/liblouis/liblouis) (LGPL-2.1+). It is optional and is not installed with `pip install omni-ingest`, because liblouis does not publish its Python bindings on PyPI. Without it, every other feature works and BRF calls raise a `RuntimeError`. The `braille` extra in `pyproject.toml` only resolves from a source checkout with `uv`; `pip install "omni-ingest[braille]"` from PyPI fails because liblouis is not published there.

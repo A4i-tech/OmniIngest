@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import contextmanager
 from uuid import uuid4
 
 import pytest
@@ -163,8 +164,6 @@ async def test_extract_agent_foreach_string_selection_writes_to_the_context(monk
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("foreach", "expected_page"), [(".items[]", 3), ('{text: "alpha"}', None)])
 async def test_extract_agent_passes_the_page_of_an_item_to_trace_scope(monkeypatch, foreach, expected_page):
-    from contextlib import contextmanager
-
     pages = []
 
     @contextmanager
@@ -407,6 +406,16 @@ async def test_transform_agent_keeps_tenant_and_content_type_and_reports_counts(
     assert (result.metadata["items_in"], result.metadata["items_out"]) == (1, 1)
     assert ctx.items[0].tenant_id == tenant_id
     assert await ctx.items[0].content.content_type(ctx) == "text/markdown"
+
+
+@pytest.mark.asyncio
+async def test_transform_agent_names_a_transform_step_with_an_unknown_item_id():
+    agent = TransformAgent(value='.items = [{id: "00000000-0000-0000-0000-000000000001", metadata: {}}]', update=["items"])
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"x", content_type="text/plain"))]
+
+    with pytest.raises(RuntimeError, match="Transform step.*00000000-0000-0000-0000-000000000001"):
+        await agent.run(ctx)
 
 
 @pytest.mark.asyncio

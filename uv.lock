@@ -4006,7 +4006,7 @@ requires-dist = [
     { name = "sarvamai", specifier = ">=0.1.30" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.50" },
     { name = "sqlmodel", specifier = ">=0.0.39" },
-    { name = "zxing-cpp", marker = "extra == 'codes'", specifier = ">=2.2" },
+    { name = "zxing-cpp", marker = "extra == 'codes'", specifier = ">=2.3" },
 ]
 provides-extras = ["anthropic", "codes", "braille", "bedrock", "cohere", "google", "groq", "huggingface", "langfuse", "mistral", "openrouter", "sentence-transformers", "storage", "voyageai", "xai"]
 

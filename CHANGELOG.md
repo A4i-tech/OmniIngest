@@ -6,7 +6,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ### Added
 
-- Page and figure steps for textbook remediation: `page_image`, `parse_page`, `build_page`, `recover_figures`, `drop_text_figures` and `decode_codes`. `decode_codes` needs the new `codes` extra. See "Page blocks and figures" in `docs/pipelines.md`.
+- Page and figure steps for textbook remediation: `page_image`, `parse_page`, `build_page`, `recover_figures`, `drop_text_figures` and `decode_codes`. `drop_text_figures` and `decode_codes` need the new `codes` extra. See "Page blocks and figures" in `docs/pipelines.md`.
 - Optional Langfuse session, step and page tags on agent and embedder calls. The host app configures Langfuse. See "Tracing with Langfuse" in `docs/advanced.md`.
 
 ### Fixed
