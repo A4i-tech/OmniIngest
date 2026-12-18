@@ -83,6 +83,10 @@ class ExtractAssertion(BaseModel):
     feedback: str = Field(..., description="Feedback sent to the model when the assertion fails")
 
 
+def _item_of(item_doc: Any, item_by_id: dict[str, KnowledgeItem]) -> KnowledgeItem | None:
+    return item_by_id.get(str(item_doc.get("id"))) if isinstance(item_doc, dict) else None
+
+
 @dataclass
 class ExtractAgentDeps:
     cursor: int
@@ -129,8 +133,7 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
         sem = asyncio.Semaphore(self.concurrency)
         for done, task in enumerate(asyncio.as_completed([self._extract(ctx, item_doc, item_by_id, sem, advance) for item_doc in selected_docs]), 1):
             item_doc, output = await task
-            if "id" in item_doc:
-                item = item_by_id[item_doc["id"]]
+            if (item := _item_of(item_doc, item_by_id)) is not None:
                 current_item_doc = {
                     "id": str(item.id),
                     "source_uri": item.source_uri,
@@ -191,7 +194,8 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
                     content.append("This is the final item. You can no longer call this tool.")
                 return [*content, await _content(item, ingestion_ctx)]
 
-            page = item_doc["metadata"].get("page") if "id" in item_doc else None
+            item = _item_of(item_doc, item_by_id)
+            page = item.metadata.get("page") if item is not None else None
             async with agent:
                 with trace_scope(page=page):
                     res = await agent.run(user_prompt, deps=ExtractAgentDeps(cursor=0, buffered_ids=tuple(item_ids)))

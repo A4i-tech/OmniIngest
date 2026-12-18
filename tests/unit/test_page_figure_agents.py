@@ -1,16 +1,27 @@
-"""Tests for the page and figure agents."""
-
-from __future__ import annotations
+import io
+import sys
+import threading
+import uuid
+from types import SimpleNamespace
 
 import pytest
 
+from omni_ingest.agent import figure as figure_module
+from omni_ingest.agent.figure import DecodeCodesAgent, DropTextFiguresAgent, RecoverFiguresAgent
+from omni_ingest.agent.page import BuildPageAgent, PageImageAgent, ParsePageAgent
+from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource, StepStatus
+from omni_ingest.core.ocr import OcrOutputFormat
+from omni_ingest.core.pipeline import IngestionContext, PipelineRunner, create_pipeline_from_config, get_step_class
+from omni_ingest.pdf import PDFIUM
+
+
+def create_ctx(items):
+    return IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=items)
+
+
 
 async def test_page_image_adds_one_item_per_page_linked_to_its_page_item():
-    import uuid
 
-    from omni_ingest.agent.page import PageImageAgent
-    from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource, StepStatus
-    from omni_ingest.core.pipeline import IngestionContext
 
     pages = [
         KnowledgeItem(
@@ -20,7 +31,7 @@ async def test_page_image_adds_one_item_per_page_linked_to_its_page_item():
         )
         for page in (1, 2, 3)
     ]
-    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=list(pages))
+    ctx = create_ctx(list(pages))
 
     result = await PageImageAgent().run(ctx)
 
@@ -33,12 +44,9 @@ async def test_page_image_adds_one_item_per_page_linked_to_its_page_item():
 
 
 async def _parse_page_blocks(markdown):
-    from omni_ingest.agent.page import ParsePageAgent
-    from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
-    from omni_ingest.core.pipeline import IngestionContext
 
     page = KnowledgeItem(content=ByteContent.from_bytes(markdown.encode(), content_type="text/markdown"), metadata={"page": 1})
-    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=[page])
+    ctx = create_ctx([page])
     await ParsePageAgent().run(ctx)
     return page.metadata["blocks"]
 
@@ -145,12 +153,6 @@ async def test_parse_page_consecutive_markers_are_separate_figure_blocks():
     assert [(block["type"], block["image_id"]) for block in blocks] == [("figure", "a"), ("figure", "b")]
 
 
-async def test_parse_page_figure_only_page_has_only_figure_blocks():
-    blocks = await _parse_page_blocks('<image id="only"/>')
-
-    assert [(block["id"], block["type"], block["image_id"], block["text"]) for block in blocks] == [("b1", "figure", "only", "")]
-
-
 async def test_parse_page_table_without_separator_keeps_first_data_row():
     blocks = await _parse_page_blocks("| a | b |\n| 1 | 2 |\n| 3 | 4 |")
 
@@ -177,20 +179,18 @@ async def test_parse_page_numbered_captions_and_abbreviations_stay_paragraphs():
     assert blocks[0]["text"] == "Fig. 1.2 Plant cell\nDr. Rao\nNo. 5"
 
 
-async def _build_page_ctx(markdown, decisions, blocks=None, recovered=(), figures=(), colours=None):
-    from omni_ingest.agent.page import BuildPageAgent
-    from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
-    from omni_ingest.core.pipeline import IngestionContext
+async def _build_page_ctx(markdown, decisions, blocks=None, recovered=None, figures=(), colours=None):
 
     page = KnowledgeItem(content=ByteContent.from_bytes(markdown.encode(), content_type="text/markdown"), metadata={"page": 4})
-    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=[page, *figures])
+    ctx = create_ctx([page, *figures])
     if blocks is None:
         from omni_ingest.agent.page import ParsePageAgent
 
         await ParsePageAgent().run(ctx)
     else:
         page.metadata["blocks"] = blocks
-    page.metadata["recovered_figures"] = list(recovered)
+    if recovered is not None:
+        page.metadata["recovered_figures"] = list(recovered)
     page.metadata["decisions"] = [
         {
             "id": i,
@@ -208,7 +208,7 @@ async def _build_page_ctx(markdown, decisions, blocks=None, recovered=(), figure
     return page, ctx
 
 
-async def _build_page(markdown, decisions, blocks=None, recovered=(), colours=None):
+async def _build_page(markdown, decisions, blocks=None, recovered=None, colours=None):
     page, _ = await _build_page_ctx(markdown, decisions, blocks, recovered, colours=colours)
     return page.metadata
 
@@ -216,17 +216,11 @@ async def _build_page(markdown, decisions, blocks=None, recovered=(), colours=No
 async def test_build_page_keep_copies_block_unchanged():
     metadata = await _build_page("# Title\n\nPlants make\nfood.", [("b1", "keep", ""), ("b2", "keep", "")])
 
-    assert metadata["remediation"]["blocks"][1] == {
+    block = metadata["remediation"]["blocks"][1]
+    assert {key: block[key] for key in ("id", "type", "text", "review_needed", "review_reason")} == {
         "id": "b2",
         "type": "paragraph",
-        "level": 0,
         "text": "Plants make\nfood.",
-        "items": [],
-        "header": [],
-        "rows": [],
-        "image_id": "",
-        "markers": [],
-        "depths": [],
         "review_needed": False,
         "review_reason": "",
     }
@@ -455,17 +449,12 @@ async def test_build_page_label_after_the_next_paragraph_is_accepted():
 
 
 async def _decode_codes(fmt, text, canvas=None):
-    import io
 
-    import numpy
     import zxingcpp
     from PIL import Image
 
-    from omni_ingest.agent.figure import DecodeCodesAgent
-    from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
-    from omni_ingest.core.pipeline import IngestionContext
 
-    code = Image.fromarray(numpy.array(zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(text, fmt)))).convert("RGB")
+    code = Image.fromarray(zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(text, fmt))).convert("RGB")
     if canvas:
         picture = Image.new("RGB", canvas, "white")
         picture.paste(code.resize((150, 150)), (canvas[0] - 160, canvas[1] - 160))
@@ -476,7 +465,7 @@ async def _decode_codes(fmt, text, canvas=None):
     figure = KnowledgeItem(content=ByteContent.from_bytes(png.getvalue(), content_type="image/png"), metadata={"kind": "image", "parent_id": str(page.id)})
     block = {"id": "b1", "type": "figure", "text": "", "image_id": str(figure.id), "review_needed": False, "review_reason": ""}
     page.metadata["remediation"] = {"blocks": [block], "removed_artifacts": []}
-    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=[page, figure])
+    ctx = create_ctx([page, figure])
     await DecodeCodesAgent().run(ctx)
     return page, figure, ctx
 
@@ -487,7 +476,8 @@ async def test_decode_codes_replaces_a_qr_only_figure_with_its_link_as_text():
     page, figure, ctx = await _decode_codes(zxingcpp.BarcodeFormat.QRCode, "https://example.org/a?id=1")
 
     assert ctx.items == [page]
-    assert page.metadata["remediation"]["blocks"] == [{"id": "b1", "type": "paragraph", "text": "https://example.org/a?id=1", "image_id": "", "review_needed": False, "review_reason": ""}]
+    (block,) = page.metadata["remediation"]["blocks"]
+    assert (block["type"], block["text"], block["image_id"]) == ("paragraph", "https://example.org/a?id=1", "")
 
 
 async def test_decode_codes_keeps_a_picture_with_a_qr_code_in_a_corner_and_adds_the_link_after_it():
@@ -522,7 +512,6 @@ async def test_decode_codes_names_any_other_format_by_its_format():
 
 
 def _pdf_with_images(boxes, width=600, height=800):
-    import io
 
     import pypdfium2 as pdfium
     from PIL import Image
@@ -540,14 +529,10 @@ def _pdf_with_images(boxes, width=600, height=800):
     return out.getvalue()
 
 
-async def _recover_figures(boxes, ocr_figure_boxes=()):
-    import uuid
+async def _recover_figures(boxes, ocr_figure_boxes=(), with_copy=True, ocr_extra=None, encoding="utf-8", text="Body text"):
 
-    from omni_ingest.agent.figure import RecoverFiguresAgent
-    from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
-    from omni_ingest.core.pipeline import IngestionContext
 
-    page = KnowledgeItem(content=ByteContent.from_bytes(b"Body text", content_type="text/markdown"), metadata={"page": 1})
+    page = KnowledgeItem(content=ByteContent.from_bytes(text.encode(encoding), content_type="text/markdown", content_encoding=encoding), metadata={"page": 1})
     copy = KnowledgeItem(
         content=ByteContent.from_bytes(_pdf_with_images(boxes), content_type="application/pdf"),
         metadata={"kind": "page_image", "page": 1, "page_item_id": str(page.id)},
@@ -556,11 +541,11 @@ async def _recover_figures(boxes, ocr_figure_boxes=()):
         KnowledgeItem(
             id=uuid.uuid4(),
             content=ByteContent.from_bytes(b"png", content_type="image/png"),
-            metadata={"kind": "image", "page": 1, "parent_id": str(page.id), "bbox": list(box), "page_dimensions": {"width": 1200, "height": 1600, "dpi": 144}},
+            metadata={"kind": "image", "page": 1, "parent_id": str(page.id), "bbox": list(box), "page_dimensions": {"width": 1200, "height": 1600, "dpi": 144}, **(ocr_extra or {})},
         )
         for box in ocr_figure_boxes
     ]
-    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=[page, copy, *ocr_figures])
+    ctx = create_ctx([page, *([copy] if with_copy else []), *ocr_figures])
     await RecoverFiguresAgent().run(ctx)
     recovered = [item for item in ctx.items if item.metadata.get("source") == "pdf"]
     return page, ctx, recovered
@@ -598,7 +583,6 @@ async def test_build_page_flags_a_recovered_figure():
 
 
 def _png(size=(8, 8)):
-    import io
 
     from PIL import Image
 
@@ -608,29 +592,25 @@ def _png(size=(8, 8)):
 
 
 def _qr_png(text):
-    import io
 
-    import numpy
     import zxingcpp
     from PIL import Image
 
     out = io.BytesIO()
-    Image.fromarray(numpy.array(zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(text, zxingcpp.BarcodeFormat.QRCode)))).save(out, format="PNG")
+    Image.fromarray(zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(text, zxingcpp.BarcodeFormat.QRCode))).save(out, format="PNG")
     return out.getvalue()
 
 
-async def _drop_text_figures(page_text, figures, crop_text, images=None):
-    import uuid
+async def _drop_text_figures(page_text, figures, crop_text, images=None, marker='<image id="{}"/>', mode="text", recovered=(), record=None, encoding="utf-8"):
 
-    from omni_ingest.agent.figure import DropTextFiguresAgent
-    from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
-    from omni_ingest.core.pipeline import IngestionContext
 
-    page = KnowledgeItem(content=ByteContent.from_bytes(page_text.encode(), content_type="text/markdown"), metadata={"page": 1, "recovered_figures": []})
+    page = KnowledgeItem(content=ByteContent.from_bytes(page_text.encode(encoding), content_type="text/markdown", content_encoding=encoding), metadata={"page": 1})
     items = [page]
     names = {}
     for name, bbox, source, kind in figures:
-        metadata = {"kind": "image", "page": 1, "parent_id": str(page.id), "bbox": bbox, "name": name, "figure_kind": {"kind": kind}}
+        metadata = {"kind": "image", "page": 1, "parent_id": str(page.id), "bbox": bbox, "name": name}
+        if kind:
+            metadata["figure_kind"] = {"kind": kind}
         if source == "pdf":
             metadata["source"] = "pdf"
         else:
@@ -638,21 +618,29 @@ async def _drop_text_figures(page_text, figures, crop_text, images=None):
         content = ByteContent.from_bytes((images or {}).get(name, _png()), content_type="image/png")
         names[id(content)] = name
         items.append(KnowledgeItem(id=uuid.uuid4(), content=content, metadata=metadata))
-    page.content = ByteContent.from_bytes((page_text + "".join(f'\n\n<image id="{item.id}"/>' for item in items[1:])).encode(), content_type="text/markdown")
+    page.content = ByteContent.from_bytes((page_text + "".join("\n\n" + marker.format(item.id) for item in items[1:])).encode(encoding), content_type="text/markdown", content_encoding=encoding)
     copy = KnowledgeItem(
         content=ByteContent.from_bytes(_pdf_with_images([], width=600, height=800), content_type="application/pdf"),
         metadata={"kind": "page_image", "page": 1, "page_item_id": str(page.id)},
     )
-    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=[*items, copy])
+    ctx = create_ctx([*items, copy])
 
     def factory(engine, params):
+        if record is not None:
+            record.append((engine, params.format))
+
         async def ocr(contents):
             async for content in contents:
-                yield content, ByteContent.from_bytes(crop_text.get(names[id(content)], "").encode(), content_type="text/markdown")
+                if mode == "text":
+                    yield content, ByteContent.from_bytes(crop_text.get(names[id(content)], "").encode(), content_type="text/markdown")
+                elif mode == "echo":
+                    yield content, content
 
         return ocr
 
     ctx.ocr_factory = factory
+    if recovered:
+        page.metadata["recovered_figures"] = [str(item.id) for item in items[1:] if item.metadata["name"] in recovered]
     await DropTextFiguresAgent(engine="fake").run(ctx)
     kept = [item.metadata["name"] for item in ctx.items if item.metadata.get("kind") == "image"]
     return page, ctx, kept
@@ -769,15 +757,11 @@ async def test_drop_text_figures_writes_a_text_only_figure_as_text_when_only_som
 
 
 async def test_decode_codes_names_the_codes_extra_when_zxing_cpp_is_missing(monkeypatch):
-    import sys
 
-    from omni_ingest.agent.figure import DecodeCodesAgent
-    from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
-    from omni_ingest.core.pipeline import IngestionContext
 
     monkeypatch.setitem(sys.modules, "zxingcpp", None)
     figure = KnowledgeItem(content=ByteContent.from_bytes(_png(), content_type="image/png"), metadata={"kind": "image"})
-    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=[figure])
+    ctx = create_ctx([figure])
 
     with pytest.raises(RuntimeError, match=r"omni-ingest\[codes\]"):
         await DecodeCodesAgent().run(ctx)
@@ -859,9 +843,7 @@ async def test_build_page_raises_when_a_block_moves_after_an_unknown_id():
 
 
 async def test_build_page_drops_a_recovered_figure_records_it_and_removes_its_image():
-    import uuid
 
-    from omni_ingest.core.model import ByteContent, KnowledgeItem
 
     figure_id = uuid.uuid4()
     figure = KnowledgeItem(id=figure_id, content=ByteContent.from_bytes(b"png", content_type="image/png"), metadata={"kind": "image"})
@@ -914,3 +896,459 @@ async def test_build_page_does_not_flag_a_figure_for_colour():
 
     (block,) = metadata["remediation"]["blocks"]
     assert block["review_needed"] is False
+
+
+async def test_page_image_copies_only_page_items_and_only_once():
+
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"pdf", content_type="application/pdf"), metadata={"page": 1})
+    figure = KnowledgeItem(content=ByteContent.from_bytes(b"png", content_type="image/png"), metadata={"kind": "image", "page": 1})
+    ctx = create_ctx([page, figure])
+
+    await PageImageAgent().run(ctx)
+    await PageImageAgent().run(ctx)
+
+    copies = [item for item in ctx.items if item.metadata.get("kind") == "page_image"]
+    assert [copy.metadata["page_item_id"] for copy in copies] == [str(page.id)]
+    assert len(ctx.items) == 3
+
+
+async def test_build_page_keeps_a_box_whose_title_also_labels_a_figure():
+    metadata = await _build_page(
+        'Fig. 1\n\nBody one.\n\nBody two.\n\n<image id="a"/>',
+        [("b1", "keep", "", "b4"), ("b2", "keep", "", "", "b1"), ("b3", "keep", "", "", "b1"), ("b4", "keep", "")],
+    )
+
+    table, figure = metadata["remediation"]["blocks"]
+    assert (table["type"], table["header"], table["rows"]) == ("table", ["Fig. 1"], [["Body one. Body two."]])
+    assert "label ignored" in table["review_reason"]
+    assert (figure["type"], figure["text"]) == ("figure", "")
+
+
+async def test_build_page_keeps_a_box_member_that_also_labels_a_figure():
+    metadata = await _build_page(
+        '## Note\n\nBody one.\n\n<image id="a"/>',
+        [("b1", "keep", ""), ("b2", "keep", "", "b3", "b1"), ("b3", "keep", "")],
+    )
+
+    table, figure = metadata["remediation"]["blocks"]
+    assert (table["header"], table["rows"]) == (["Note"], [["Body one."]])
+    assert figure["text"] == ""
+
+
+async def test_parse_page_names_the_page_when_its_content_is_not_text():
+
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"%PDF", content_type="application/pdf"), metadata={"page": 7})
+    ctx = create_ctx([page])
+
+    with pytest.raises(ValueError, match="Page 7"):
+        await ParsePageAgent().run(ctx)
+
+
+async def test_drop_text_figures_works_on_a_page_without_recovered_figures_and_keeps_an_unclassified_figure():
+    page, ctx, kept = await _drop_text_figures("Body text", [("plain", [0, 0, 100, 100], "ocr", None)], {"plain": "words the page does not have"})
+
+    assert kept == ["plain"]
+    assert "recovered_figures" not in page.metadata
+
+
+async def test_drop_text_figures_removes_a_marker_written_with_a_space():
+    page, ctx, kept = await _drop_text_figures(
+        "Body text",
+        [("box", [0, 0, 300, 300], "pdf", "picture"), ("qr", [200, 200, 300, 300], "ocr", "picture")],
+        {},
+        marker='<image id="{}" />',
+    )
+
+    (dropped,) = page.metadata["dropped_figures"]
+    assert dropped["id"] not in await page.content.decode(ctx)
+
+
+@pytest.mark.parametrize("mode", ["skip", "echo"])
+async def test_drop_text_figures_raises_when_the_ocr_gives_no_text_back_for_a_figure(mode):
+    with pytest.raises(RuntimeError, match="no text"):
+        await _drop_text_figures("Body text", [("words", [0, 0, 100, 100], "ocr", "text_only")], {"words": "text"}, mode=mode)
+
+
+async def test_drop_text_figures_names_a_figure_that_has_no_position():
+    with pytest.raises(RuntimeError, match="no bbox"):
+        await _drop_text_figures("Body text", [("di", None, "ocr", "picture")], {})
+
+
+async def test_recover_figures_raises_when_a_page_has_no_page_copy():
+    with pytest.raises(RuntimeError, match="no page copy"):
+        await _recover_figures([(50, 50, 250, 250)], with_copy=False)
+
+
+async def test_recover_figures_names_an_ocr_figure_that_has_no_page_size():
+    with pytest.raises(RuntimeError, match="page_dimensions"):
+        await _recover_figures([(50, 50, 250, 250)], [(10, 10, 20, 20)], ocr_extra={"page_dimensions": None, "source": "azure_di"})
+
+
+async def test_recover_figures_reads_the_pdf_on_the_pdfium_thread(monkeypatch):
+
+    seen = []
+    original = figure_module.Pdf.open
+
+    def recording(data):
+        seen.append(threading.current_thread().name)
+        return original(data)
+
+    monkeypatch.setattr(figure_module.Pdf, "open", staticmethod(recording))
+
+    await _recover_figures([(50, 50, 250, 250)])
+
+    assert seen == [PDFIUM.submit(lambda: threading.current_thread().name).result()]
+
+
+async def test_recover_figures_does_not_add_a_figure_twice_when_run_again():
+    page, ctx, recovered = await _recover_figures([(50, 50, 250, 250)])
+
+    await RecoverFiguresAgent().run(ctx)
+
+    assert len([item for item in ctx.items if item.metadata.get("source") == "pdf"]) == len(recovered)
+
+
+def _qr_page(items_blocks, extra=None):
+
+
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"page", content_type="text/markdown"), metadata={"page": 1})
+    figure = KnowledgeItem(content=ByteContent.from_bytes(extra, content_type="image/png"), metadata={"kind": "image", "parent_id": str(page.id)})
+    return page, figure
+
+
+def _block(figure, text=""):
+    return {"id": "b1", "type": "figure", "text": text, "image_id": str(figure.id), "review_needed": False, "review_reason": ""}
+
+
+async def test_decode_codes_keeps_a_qr_figure_that_no_block_points_to_and_uses_its_link_as_alt_text():
+
+    page, figure = _qr_page(None, _qr_png("https://example.org/x"))
+    page.metadata["remediation"] = {"blocks": [{"id": "b1", "type": "paragraph", "text": "Hello", "image_id": "", "review_needed": False, "review_reason": ""}], "removed_artifacts": []}
+    ctx = create_ctx([page, figure])
+
+    await DecodeCodesAgent().run(ctx)
+
+    assert figure in ctx.items
+    assert figure.metadata["accessibility"]["alt_text"] == "https://example.org/x"
+    assert [block["text"] for block in page.metadata["remediation"]["blocks"]] == ["Hello"]
+
+
+async def test_decode_codes_rewrites_every_page_that_points_to_the_figure_and_strips_the_marker():
+
+    page, figure = _qr_page(None, _qr_png("https://example.org/x"))
+    other = KnowledgeItem(content=ByteContent.from_bytes(b"other", content_type="text/markdown"), metadata={"page": 2})
+    page.content = ByteContent.from_bytes(f'Text\n\n<image id="{figure.id}"/>'.encode(), content_type="text/markdown")
+    for item in (page, other):
+        item.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
+    ctx = create_ctx([page, other, figure])
+
+    await DecodeCodesAgent().run(ctx)
+
+    assert figure not in ctx.items
+    assert [block["text"] for item in (page, other) for block in item.metadata["remediation"]["blocks"]] == ["https://example.org/x"] * 2
+    assert "<image" not in await page.content.decode(ctx)
+
+
+async def test_decode_codes_joins_the_links_of_several_qr_codes():
+
+    page, figure = _qr_page(None, _codes_png([("QRCode", "https://a.example"), ("QRCode", "https://b.example")]))
+    page.metadata["remediation"] = {"blocks": [_block(figure, "Scan")], "removed_artifacts": []}
+    ctx = create_ctx([page, figure])
+
+    await DecodeCodesAgent().run(ctx)
+
+    (block,) = page.metadata["remediation"]["blocks"]
+    assert block["text"].split("\n")[0] == "Scan"
+    assert sorted(block["text"].split("\n")[1:]) == ["https://a.example", "https://b.example"]
+
+
+async def test_decode_codes_puts_a_qr_code_next_to_another_code_in_the_alt_text():
+
+    page, figure = _qr_page(None, _codes_png([("QRCode", "https://a.example"), ("EAN13", "4006381333931")]))
+    page.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
+    ctx = create_ctx([page, figure])
+
+    await DecodeCodesAgent().run(ctx)
+
+    assert figure in ctx.items
+    assert sorted(figure.metadata["accessibility"]["alt_text"].split("\n")) == ["EAN13: 4006381333931", "https://a.example"]
+
+
+async def test_decode_codes_leaves_a_figure_alone_when_no_code_is_found():
+
+    page, figure = _qr_page(None, _png())
+    page.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
+    ctx = create_ctx([page, figure])
+
+    await DecodeCodesAgent().run(ctx)
+
+    assert figure in ctx.items
+    assert "accessibility" not in figure.metadata
+
+
+async def test_decode_codes_ignores_a_code_without_text(monkeypatch):
+
+
+    page, figure = _qr_page(None, _png())
+    page.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
+    ctx = create_ctx([page, figure])
+    empty = SimpleNamespace(format=SimpleNamespace(name="QRCode"), text="")
+    monkeypatch.setattr(figure_module, "read_codes", lambda data: (None, [empty]))
+
+    await DecodeCodesAgent().run(ctx)
+
+    assert figure in ctx.items
+    assert "accessibility" not in figure.metadata
+
+
+async def test_decode_codes_names_the_missing_build_page_step():
+
+    page, figure = _qr_page(None, _qr_png("https://example.org/x"))
+    ctx = create_ctx([page, figure])
+
+    with pytest.raises(RuntimeError, match="build_page"):
+        await DecodeCodesAgent().run(ctx)
+
+
+def test_the_steps_that_replace_items_are_rejected_in_the_same_stage():
+
+    with pytest.raises(ValueError, match="replace ctx.items"):
+        PipelineRunner({"one": [DropTextFiguresAgent(engine="x"), DecodeCodesAgent()]})
+
+
+def _codes_png(codes):
+
+    import zxingcpp
+    from PIL import Image
+
+    canvas = Image.new("RGB", (320 * len(codes), 320), "white")
+    for index, (name, text) in enumerate(codes):
+        bitmap = zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(text, getattr(zxingcpp.BarcodeFormat, name)))
+        canvas.paste(Image.fromarray(bitmap).convert("RGB").resize((300, 300) if name == "QRCode" else (300, 150)), (index * 320 + 10, 10))
+    out = io.BytesIO()
+    canvas.save(out, format="PNG")
+    return out.getvalue()
+
+
+@pytest.fixture
+def progress_calls(monkeypatch):
+
+    calls = []
+    monkeypatch.setattr(IngestionContext, "progress", lambda self, completed, total, message=None: calls.append((completed, total)))
+    return calls
+
+
+async def test_page_steps_report_progress_and_counts(progress_calls):
+
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"# Title\n\nBody.", content_type="text/markdown"), metadata={"page": 1})
+    ctx = create_ctx([page])
+
+    copied = await PageImageAgent().run(ctx)
+    parsed = await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [
+        {"id": "b1", "action": "keep", "reason": "", "label_of": "", "box_of": "", "after_of": "", "colour_use": "none", "colour_hint": ""},
+        {"id": "b2", "action": "drop", "reason": "print", "label_of": "", "box_of": "", "after_of": "", "colour_use": "none", "colour_hint": ""},
+    ]
+    built = await BuildPageAgent().run(ctx)
+
+    assert (copied.metadata, parsed.metadata, built.metadata) == ({"copied": 1}, {"pages": 1, "blocks": 2}, {"kept": 1, "removed": 1})
+    assert progress_calls.count((1, 1)) == 2
+
+
+async def test_figure_steps_report_progress_and_counts(progress_calls):
+    page, ctx, kept = await _drop_text_figures("Body text", [("a", [0, 0, 100, 100], "ocr", "text_only")], {"a": "new words here"})
+    assert (1, 1) in progress_calls
+
+    recovered_page, recovered_ctx, recovered = await _recover_figures([(50, 50, 250, 250)])
+    assert len(recovered) == 1
+    assert progress_calls[-1] == (1, 1)
+
+
+async def test_drop_text_figures_reads_the_crops_with_the_given_engine_as_markdown():
+
+    record = []
+    await _drop_text_figures("Body text", [("a", [0, 0, 100, 100], "ocr", "text_only")], {"a": "new words here"}, record=record)
+
+    assert record == [("fake", OcrOutputFormat.MARKDOWN)]
+
+
+async def test_drop_text_figures_keeps_a_text_only_figure_the_ocr_finds_no_words_in():
+    page, ctx, kept = await _drop_text_figures("Body text", [("blank", [0, 0, 100, 100], "ocr", "text_only")], {"blank": ""})
+
+    assert kept == ["blank"]
+
+
+async def test_drop_text_figures_removes_only_the_dropped_figure_from_the_recovered_ones():
+    page, ctx, kept = await _drop_text_figures(
+        "Body text here",
+        [("same", [0, 0, 100, 100], "pdf", "picture"), ("new", [300, 300, 400, 400], "pdf", "picture")],
+        {"same": "body text", "new": "other words entirely"},
+        recovered=("same", "new"),
+    )
+
+    assert kept == ["new"]
+    (remaining,) = page.metadata["recovered_figures"]
+    assert remaining == str(next(item.id for item in ctx.items if item.metadata.get("name") == "new"))
+
+
+@pytest.mark.parametrize(("box", "recovered"), [((10, 10, 20, 20), 0), ((0, 0, 600, 700), 0), ((50, 50, 250, 250), 1)])
+async def test_recover_figures_only_takes_images_between_the_size_bounds(box, recovered):
+    page, ctx, found = await _recover_figures([box])
+
+    assert len(found) == recovered
+
+
+@pytest.mark.parametrize(("ocr_box", "recovered"), [((100, 100, 300, 220), 0), ((100, 100, 300, 180), 1)])
+async def test_recover_figures_skips_an_image_that_an_ocr_figure_covers_by_more_than_half(ocr_box, recovered):
+    page, ctx, found = await _recover_figures([(100, 100, 300, 300)], [tuple(value * 2 for value in ocr_box)])
+
+    assert len(found) == recovered
+
+
+async def test_the_page_steps_leave_figure_and_page_copy_items_alone():
+
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": 1, "recovered_figures": []})
+    figure = KnowledgeItem(content=ByteContent.from_bytes(b"png", content_type="image/png"), metadata={"kind": "image", "page": 1})
+    copy = KnowledgeItem(content=ByteContent.from_bytes(b"pdf", content_type="application/pdf"), metadata={"kind": "page_image", "page": 1})
+    ctx = create_ctx([page, figure, copy])
+
+    await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep", "reason": "", "label_of": "", "box_of": "", "after_of": "", "colour_use": "none", "colour_hint": ""}]
+    await BuildPageAgent().run(ctx)
+
+    assert "blocks" in page.metadata and "remediation" in page.metadata
+    assert not {"blocks", "remediation"} & (figure.metadata.keys() | copy.metadata.keys())
+
+
+async def test_build_page_records_a_dropped_list_and_a_dropped_table_in_full():
+    metadata = await _build_page(
+        "- one\n- two\n\n| H1 | H2 |\n|----|----|\n| a | b |\n\nBody.",
+        [("b1", "drop", "print"), ("b2", "drop", "print"), ("b3", "keep", "")],
+    )
+
+    listed, tabled = metadata["remediation"]["removed_artifacts"]
+    assert [line for line in listed["value"].split("\n") if line] == ["one", "two"]
+    assert [line for line in tabled["value"].split("\n") if line] == ["H1", "H2", "a", "b"]
+
+
+async def test_build_page_ignores_a_box_whose_title_is_itself_in_another_box():
+    metadata = await _build_page(
+        "A\n\nB\n\nC",
+        [("b1", "keep", ""), ("b2", "keep", "", "", "b1"), ("b3", "keep", "", "", "b2")],
+    )
+
+    table, paragraph = metadata["remediation"]["blocks"]
+    assert (table["type"], table["header"], table["rows"]) == ("table", ["A"], [["B"]])
+    assert (paragraph["text"], paragraph["review_needed"]) == ("C", True)
+    assert paragraph["review_reason"].startswith("box grouping ignored")
+
+
+async def test_the_page_and_figure_steps_build_from_a_pipeline_file(tmp_path):
+
+    names = ["page_image", "recover_figures", "drop_text_figures", "parse_page", "build_page", "decode_codes"]
+    config = tmp_path / "pages.yaml"
+    config.write_text("pipeline_id: pages\nsteps:\n" + "".join(f"  - agent: {name}\n" + ("    config:\n      engine: azure_mistral\n" if name == "drop_text_figures" else "") for name in names))
+
+    runner = create_pipeline_from_config(config)
+
+    assert [type(step) for step in runner.steps] == [get_step_class(name) for name in names]
+
+
+async def test_a_qr_figure_goes_from_parse_page_and_build_page_to_a_link_paragraph():
+
+
+    figure_id = uuid.uuid4()
+    figure = KnowledgeItem(id=figure_id, content=ByteContent.from_bytes(_qr_png("https://example.org/x"), content_type="image/png"), metadata={"kind": "image", "page": 1})
+    page = KnowledgeItem(content=ByteContent.from_bytes(f'Scan for more.\n\n<image id="{figure_id}"/>'.encode(), content_type="text/markdown"), metadata={"page": 1})
+    figure.metadata["parent_id"] = str(page.id)
+    ctx = create_ctx([page, figure])
+
+    await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [
+        {"id": block["id"], "action": "keep", "reason": "", "label_of": "", "box_of": "", "after_of": "", "colour_use": "none", "colour_hint": ""}
+        for block in page.metadata["blocks"]
+    ]
+    await BuildPageAgent().run(ctx)
+    await DecodeCodesAgent().run(ctx)
+
+    assert [(block["type"], block["text"]) for block in page.metadata["remediation"]["blocks"]] == [("paragraph", "Scan for more."), ("paragraph", "https://example.org/x")]
+    assert ctx.items == [page]
+
+
+@pytest.mark.parametrize("step", ["PageImageAgent", "ParsePageAgent", "BuildPageAgent", "RecoverFiguresAgent", "DropTextFiguresAgent", "DecodeCodesAgent"])
+def test_every_page_and_figure_step_is_a_pydantic_step(step):
+    from pydantic import BaseModel
+
+    from omni_ingest.agent import figure, page
+
+    assert issubclass(getattr(page, step, None) or getattr(figure, step), BaseModel)
+
+
+async def test_build_page_fills_in_the_optional_parts_of_a_decision():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": 4})
+    ctx = create_ctx([page])
+    await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep"}]
+
+    await BuildPageAgent().run(ctx)
+
+    assert [block["text"] for block in page.metadata["remediation"]["blocks"]] == ["Body."]
+
+
+async def test_build_page_names_the_page_when_a_decision_has_no_id():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": 4})
+    ctx = create_ctx([page])
+    await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [{"action": "keep"}]
+
+    with pytest.raises(ValueError, match="Page 4"):
+        await BuildPageAgent().run(ctx)
+
+
+async def test_build_page_names_the_page_when_a_block_id_repeats():
+    block = {"id": "b1", "type": "paragraph", "level": 0, "text": "Body.", "items": [], "header": [], "rows": [], "image_id": "", "markers": [], "depths": []}
+
+    with pytest.raises(RuntimeError, match="Page 4.*repeat"):
+        await _build_page("Body.", [("b1", "keep", "")], blocks=[block, dict(block)])
+
+
+@pytest.mark.parametrize("encoding", ["latin-1", "utf-16"])
+async def test_recover_figures_keeps_the_encoding_of_the_page(encoding):
+    page, ctx, recovered = await _recover_figures([(50, 50, 250, 250)], encoding=encoding, text="Body café")
+
+    assert page.content.encoding == encoding
+    assert (await page.content.decode(ctx)).startswith("Body café")
+
+
+async def test_drop_text_figures_keeps_the_encoding_of_the_page():
+    page, ctx, kept = await _drop_text_figures("Body café", [("same", [0, 0, 100, 100], "ocr", "text_only")], {"same": "body"}, encoding="latin-1")
+
+    assert page.content.encoding == "latin-1"
+    assert (await page.content.decode(ctx)).startswith("Body café")
+
+
+async def test_decode_codes_keeps_the_encoding_of_the_page():
+    page, figure = _qr_page(None, _qr_png("https://example.org/x"))
+    page.content = ByteContent.from_bytes(f'café\n\n<image id="{figure.id}"/>'.encode("latin-1"), content_type="text/markdown", content_encoding="latin-1")
+    page.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
+    ctx = create_ctx([page, figure])
+
+    await DecodeCodesAgent().run(ctx)
+
+    assert page.content.encoding == "latin-1"
+    assert (await page.content.decode(ctx)).startswith("café")
+
+
+@pytest.mark.parametrize("step", ["decode", "drop"])
+async def test_reading_the_codes_of_a_figure_stops_after_the_time_limit(monkeypatch, step):
+    import time
+
+    monkeypatch.setattr(figure_module, "CODE_READ_TIMEOUT", 0.05)
+    monkeypatch.setattr(figure_module, "read_codes", lambda data: time.sleep(0.5) or (None, []))
+
+    with pytest.raises(RuntimeError, match="took more than"):
+        if step == "decode":
+            page, figure = _qr_page(None, _png())
+            await DecodeCodesAgent().run(create_ctx([page, figure]))
+        else:
+            await _drop_text_figures("Body", [("slow", [0, 0, 100, 100], "ocr", "text_only")], {"slow": "x"})

@@ -114,16 +114,18 @@ _STEP_FACTORY: StepFactory = {
 
     "image_extraction": agent.document.ImageExtractionAgent,
     "rasterize": agent.document.RasterizeAgent,
-    "page_image": agent.page.PageImageAgent,
-    "parse_page": agent.page.ParsePageAgent,
-    "build_page": agent.page.BuildPageAgent,
-    "recover_figures": agent.figure.RecoverFiguresAgent,
-    "drop_text_figures": agent.figure.DropTextFiguresAgent,
-    "decode_codes": agent.figure.DecodeCodesAgent,
     "ocr": agent.document.OcrAgent,
     "page_chunking": agent.chunking.PageChunkingAgent,
     "page_stitching": agent.chunking.PageStitchingAgent,
     "timed_chunking": agent.chunking.TimedChunkingAgent,
+
+    "page_image": agent.page.PageImageAgent,
+    "parse_page": agent.page.ParsePageAgent,
+    "build_page": agent.page.BuildPageAgent,
+
+    "recover_figures": agent.figure.RecoverFiguresAgent,
+    "drop_text_figures": agent.figure.DropTextFiguresAgent,
+    "decode_codes": agent.figure.DecodeCodesAgent,
 
     "prompt": agent.enrichment.PromptAgent,
 

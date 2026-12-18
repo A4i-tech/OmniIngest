@@ -17,6 +17,14 @@ from pypdf.generic import ArrayObject, ByteStringObject, ContentStream, Dictiona
 Rect = tuple[float, float, float, float]
 Matrix = tuple[float, float, float, float, float, float]
 
+
+def intersect(a: Rect, b: Rect) -> Rect:
+    return (max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3]))
+
+
+def area(r: Rect) -> float:
+    return max(r[2] - r[0], 0) * max(r[3] - r[1], 0)
+
 PDFIUM = ThreadPoolExecutor(max_workers=1)  # PDFium is not thread-safe, even across documents
 
 _PNG_MODES = {"1", "L", "LA", "P", "RGB", "RGBA"}

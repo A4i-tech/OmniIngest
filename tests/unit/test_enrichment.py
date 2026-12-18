@@ -124,6 +124,66 @@ async def test_extract_agent_foreach_document_without_id_or_metadata(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_extract_agent_foreach_projection_with_id_but_no_metadata_writes_to_that_item(monkeypatch):
+    agent = ExtractAgent(foreach=".items[] | {id, text}", input=".text", path=".metadata.keywords", prompt="Keywords.", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"))]
+    use_test_model(agent, "new", monkeypatch)
+
+    await agent.run(ctx)
+
+    assert ctx.items[0].metadata["keywords"] == "new"
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_foreach_document_with_an_unrelated_id_writes_to_the_context(monkeypatch):
+    agent = ExtractAgent(foreach='{id: "unrelated", text: "alpha"}', input=".text", path=".metadata.profile", prompt="Profile.", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"))]
+    use_test_model(agent, "profiled", monkeypatch)
+
+    await agent.run(ctx)
+
+    assert ctx.metadata["profile"] == "profiled"
+    assert ctx.items[0].metadata == {}
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_foreach_string_selection_writes_to_the_context(monkeypatch):
+    agent = ExtractAgent(foreach='[.items[].text] | join(" ")', input=".", path=".metadata.joined", prompt="Join.", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"valid"))]
+    use_test_model(agent, "joined", monkeypatch)
+
+    await agent.run(ctx)
+
+    assert ctx.metadata["joined"] == "joined"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("foreach", "expected_page"), [(".items[]", 3), ('{text: "alpha"}', None)])
+async def test_extract_agent_passes_the_page_of_an_item_to_trace_scope(monkeypatch, foreach, expected_page):
+    from contextlib import contextmanager
+
+    pages = []
+
+    @contextmanager
+    def record(**kwargs):
+        pages.append(kwargs["page"])
+        yield
+
+    monkeypatch.setattr("omni_ingest.agent.enrichment.trace_scope", record)
+    agent = ExtractAgent(foreach=foreach, input=".text", path=".metadata.x", prompt="p", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"), metadata={"page": 3})]
+    use_test_model(agent, "v", monkeypatch)
+
+    await agent.run(ctx)
+
+    assert pages == [expected_page]
+
+
+@pytest.mark.asyncio
 async def test_extract_agent_document_scope(monkeypatch):
     agent = ExtractAgent(
         foreach=".",
