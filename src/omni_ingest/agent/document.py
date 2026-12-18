@@ -14,17 +14,10 @@ if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
 from ..core.config import settings
+from ..core.content import image_marker
 from ..core.model import ByteContent, JqExpression, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import Figure, OcrBuilderParams, OcrOutputFormat
-from ..pdf import PDFIUM, Pdf, Rect, rasterize
-
-
-def _intersect(a: Rect, b: Rect) -> Rect:
-    return (max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3]))
-
-
-def _area(r: Rect) -> float:
-    return max(r[2] - r[0], 0) * max(r[3] - r[1], 0)
+from ..pdf import PDFIUM, Pdf, area, intersect, rasterize, visible_regions
 
 
 class ImageExtractionAgent(BaseModel, Step):
@@ -85,21 +78,16 @@ class ImageExtractionAgent(BaseModel, Step):
                 regions = page.image_boxes()
                 tables = [] if self.include_tables or not self.include_vector else page.table_boxes()
                 if self.include_vector:
-                    regions.extend(rect for rect in page.drawing_clusters() if not any(_area(_intersect(rect, table)) >= _area(rect) * 0.8 for table in tables))
+                    regions.extend(rect for rect in page.drawing_clusters() if not any(area(intersect(rect, table)) >= area(rect) * 0.8 for table in tables))
 
                 seen: dict[bytes, uuid.UUID] = {}
-                for rect in regions:
-                    rect = _intersect(rect, page.rect)
-                    area, page_area = _area(rect), _area(page.rect)
-                    if area < page_area * 0.001 or area > page_area * 0.8:
-                        continue
-
-                    rect = _intersect((rect[0] - self.padding, rect[1] - self.padding, rect[2] + self.padding, rect[3] + self.padding), page.rect)
+                for rect in visible_regions(page, regions):
+                    rect = intersect((rect[0] - self.padding, rect[1] - self.padding, rect[2] + self.padding, rect[3] + self.padding), page.rect)
                     content = page.render_png(rect, self.dpi)
                     duplicate = self.deduplicate and content in seen
                     id = seen[content] if duplicate else uuid.uuid4()
                     seen.setdefault(content, id)
-                    marker = f'<image id="{id}"/>'
+                    marker = image_marker(id)
                     if self.mode == "redact":
                         page.redact(rect, marker)
                     elif self.mode == "caption":
@@ -107,7 +95,7 @@ class ImageExtractionAgent(BaseModel, Step):
                     if duplicate:
                         continue
 
-                    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect]}
+                    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "source": "pdf"}
                     extracted.append(KnowledgeItem(id=id, content=ByteContent.from_bytes(content, content_type="image/png", content_encoding="binary"), tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata))
 
             if self.mode != "preserve":

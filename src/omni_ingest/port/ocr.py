@@ -28,6 +28,7 @@ from sarvamai import SarvamAI
 from omni_ingest.parser import read_resources
 
 from ..core.config import settings
+from ..core.content import image_marker
 from ..core.model import AgentMixin, ByteContent
 from ..core.ocr import Figure, Ocr, OcrBuilderParams, OcrFactory, OcrOutputFormat, simple
 
@@ -214,7 +215,7 @@ def _mistral_page_figures(page, params: OcrBuilderParams, seen: dict[str, UUID])
             figure_id = figure.id
             if digest is not None:
                 seen[digest] = figure_id
-        text = text.replace(f"![{image.id}]({image.id})", f'<image id="{figure_id}"/>')
+        text = text.replace(f"![{image.id}]({image.id})", image_marker(figure_id))
     return text, figures
 
 

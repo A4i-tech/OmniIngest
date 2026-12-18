@@ -78,6 +78,10 @@ class ExtractAssertion(BaseModel):
     feedback: str = Field(..., description="Feedback sent to the model when the assertion fails")
 
 
+def _item_of(item_doc: Any, item_by_id: dict[str, KnowledgeItem]) -> KnowledgeItem | None:
+    return item_by_id.get(str(item_doc.get("id"))) if isinstance(item_doc, dict) else None
+
+
 @dataclass
 class ExtractAgentDeps:
     cursor: int
@@ -124,8 +128,7 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
         sem = asyncio.Semaphore(self.concurrency)
         for done, task in enumerate(asyncio.as_completed([self._extract(ctx, item_doc, item_by_id, sem, advance) for item_doc in selected_docs]), 1):
             item_doc, output = await task
-            if "id" in item_doc:
-                item = item_by_id[item_doc["id"]]
+            if (item := _item_of(item_doc, item_by_id)) is not None:
                 current_item_doc = {
                     "id": str(item.id),
                     "source_uri": item.source_uri,
@@ -186,7 +189,8 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
                     content.append("This is the final item. You can no longer call this tool.")
                 return [*content, await _content(item, ingestion_ctx)]
 
-            page = item_doc["metadata"].get("page")
+            item = _item_of(item_doc, item_by_id)
+            page = item.metadata.get("page") if item is not None else None
             async with agent:
                 with trace_scope(page=page):
                     res = await agent.run(user_prompt, deps=ExtractAgentDeps(cursor=0, buffered_ids=tuple(item_ids)))
@@ -215,7 +219,16 @@ class TransformAgent(BaseModel, Step):
             return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"update": self.update})
         source = {item.id: item for item in ctx.items}
         count = len(ctx.items)
-        ctx.items = [source[doc.id] if doc.text is None else _item_from_doc(doc) for doc in result.items]
+        if unknown := next((doc.id for doc in result.items if doc.text is None and doc.id not in source), None):
+            raise RuntimeError(f"Transform step returned unknown item id {unknown}")
+        ctx.items = []
+        for doc in result.items:
+            if doc.text is None:
+                item = source[doc.id]
+                item.metadata = doc.metadata
+            else:
+                item = _item_from_doc(doc)
+            ctx.items.append(item)
         if not ctx.items:
             return StepResult(status=StepStatus.SKIPPED, error="Transform produced no items", metadata={"items_in": count, "items_out": 0})
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"update": self.update, "items_in": count, "items_out": len(ctx.items)})

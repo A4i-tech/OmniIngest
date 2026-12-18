@@ -17,3 +17,9 @@ Found by scanning the installed core dependency set (`pip-licenses`). All other 
 - **azure-cognitiveservices-speech** (Microsoft Speech SDK): proprietary Microsoft licence, installed from PyPI and not redistributed here. Use is governed by Microsoft's licence terms.
 - **mistralai**: no licence in package metadata. Its upstream repository (`mistralai/client-python`) is Apache-2.0.
 - **certifi**, **pathspec**, **tqdm** (MPL-2.0 AND MIT): MPL-2.0 components, used unmodified.
+
+## zxing-cpp (Apache-2.0)
+
+- Used for: reading QR codes and barcodes in the `decode_codes` step (`omni_ingest/agent/figure.py`). Optional: install with `pip install omni-ingest[codes]`. Imported lazily; nothing else depends on it.
+- Upstream: https://github.com/zxing-cpp/zxing-cpp
+- Installed from PyPI as a wheel; not distributed in this repository.

@@ -54,3 +54,12 @@ async def test_image_extraction_captions_parent_with_extracted_item_id(original)
     page = page_of(content)
     assert f'<image id="{extracted[0].id}"/>' in page.extract_text()
     assert len(page.images) == 1
+
+
+
+@pytest.mark.asyncio
+async def test_image_extraction_marks_each_figure_as_pdf_sourced(original):
+    parent = KnowledgeItem(content=ByteContent.from_bytes(original))
+    extracted = ImageExtractionAgent(include_vector=False, padding=0, dpi=72)._extract_pdf(parent, original)
+
+    assert {item.metadata["source"] for item in extracted} == {"pdf"}

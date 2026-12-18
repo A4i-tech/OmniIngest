@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import contextmanager
 from uuid import uuid4
 
 import pytest
@@ -103,6 +104,82 @@ async def test_extract_agent_jq_foreach_and_input(monkeypatch):
     assert result.metadata["items_processed"] == 1
     assert ctx.items[0].metadata["keywords"] == ["new"]
     assert ctx.items[1].metadata == {}
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_foreach_document_without_id_or_metadata(monkeypatch):
+    agent = ExtractAgent(
+        foreach='{text: ([.items[].text] | join(" "))}',
+        input=".text",
+        path=".metadata.profile",
+        prompt="Profile the book.",
+        schema={"type": "string"},
+    )
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"))]
+    use_test_model(agent, "profiled", monkeypatch)
+
+    await agent.run(ctx)
+
+    assert ctx.metadata["profile"] == "profiled"
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_foreach_projection_with_id_but_no_metadata_writes_to_that_item(monkeypatch):
+    agent = ExtractAgent(foreach=".items[] | {id, text}", input=".text", path=".metadata.keywords", prompt="Keywords.", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"))]
+    use_test_model(agent, "new", monkeypatch)
+
+    await agent.run(ctx)
+
+    assert ctx.items[0].metadata["keywords"] == "new"
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_foreach_document_with_an_unrelated_id_writes_to_the_context(monkeypatch):
+    agent = ExtractAgent(foreach='{id: "unrelated", text: "alpha"}', input=".text", path=".metadata.profile", prompt="Profile.", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"))]
+    use_test_model(agent, "profiled", monkeypatch)
+
+    await agent.run(ctx)
+
+    assert ctx.metadata["profile"] == "profiled"
+    assert ctx.items[0].metadata == {}
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_foreach_string_selection_writes_to_the_context(monkeypatch):
+    agent = ExtractAgent(foreach='[.items[].text] | join(" ")', input=".", path=".metadata.joined", prompt="Join.", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"valid"))]
+    use_test_model(agent, "joined", monkeypatch)
+
+    await agent.run(ctx)
+
+    assert ctx.metadata["joined"] == "joined"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("foreach", "expected_page"), [(".items[]", 3), ('{text: "alpha"}', None)])
+async def test_extract_agent_passes_the_page_of_an_item_to_trace_scope(monkeypatch, foreach, expected_page):
+    pages = []
+
+    @contextmanager
+    def record(**kwargs):
+        pages.append(kwargs["page"])
+        yield
+
+    monkeypatch.setattr("omni_ingest.agent.enrichment.trace_scope", record)
+    agent = ExtractAgent(foreach=foreach, input=".text", path=".metadata.x", prompt="p", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"), metadata={"page": 3})]
+    use_test_model(agent, "v", monkeypatch)
+
+    await agent.run(ctx)
+
+    assert pages == [expected_page]
 
 
 @pytest.mark.asyncio
@@ -259,6 +336,20 @@ async def test_transform_agent_emits_items():
 
 
 @pytest.mark.asyncio
+async def test_transform_agent_keeps_metadata_changes_on_an_item_without_text():
+    agent = TransformAgent(value=".items |= map(.metadata.note = \"changed\")", update=["items"])
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"\x89PNG", content_type="image/png"), metadata={"note": "original"})]
+    original = ctx.items[0]
+
+    result = await agent.run(ctx)
+
+    assert result.status == StepStatus.SUCCESS
+    assert ctx.items[0] is original
+    assert ctx.items[0].metadata == {"note": "changed"}
+
+
+@pytest.mark.asyncio
 async def test_transform_agent_maps_nested_metadata():
     agent = TransformAgent(
         value=r"""
@@ -315,6 +406,16 @@ async def test_transform_agent_keeps_tenant_and_content_type_and_reports_counts(
     assert (result.metadata["items_in"], result.metadata["items_out"]) == (1, 1)
     assert ctx.items[0].tenant_id == tenant_id
     assert await ctx.items[0].content.content_type(ctx) == "text/markdown"
+
+
+@pytest.mark.asyncio
+async def test_transform_agent_names_a_transform_step_with_an_unknown_item_id():
+    agent = TransformAgent(value='.items = [{id: "00000000-0000-0000-0000-000000000001", metadata: {}}]', update=["items"])
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"x", content_type="text/plain"))]
+
+    with pytest.raises(RuntimeError, match="Transform step.*00000000-0000-0000-0000-000000000001"):
+        await agent.run(ctx)
 
 
 @pytest.mark.asyncio
