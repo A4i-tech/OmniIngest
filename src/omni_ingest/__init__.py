@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import traceback
 from pathlib import Path
 from typing import Any
 
 from .core import event
+from .core.credentials import redact
 from .core.model import Resource, StepResult, StepStatus
 from .core.output import Output, parse
 from .core.pipeline import IngestionContext, create_pipeline_from_config
@@ -20,7 +22,7 @@ async def run(pipeline: Path | str, resource: Resource | str, *, output: Output 
         try:
             run_results = await runner.run(ctx)
         except Exception:
-            logger.exception("Run %s failed", ctx.run_id)
+            logger.error("Run %s failed\n%s", ctx.run_id, redact(ctx, traceback.format_exc()))
             continue
         finally:
             event.shutdown(ctx.run_id)

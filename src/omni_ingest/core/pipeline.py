@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import re
+import sys
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Mapping
 from contextvars import ContextVar
@@ -33,6 +34,7 @@ from ..parser import read_resources
 from ..port.content import default_content_resolver
 from ..port.ocr import default_factory as default_ocr_factory
 from ..port.speech import default_stt_factory, default_tts_factory
+from .credentials import CredentialResolver, redact
 from .model import KnowledgeItem, PipelineCheckpoint, PipelineConfig, ResolvedResource, Resource, Step, StepConfig, StepResult, StepStatus, ValidationCheck, ValidationMode
 from .ocr import OcrFactory
 from .output import Output, OutputResult
@@ -80,6 +82,10 @@ class IngestionContext(Generic[ResourceT]):  # noqa: UP046
 
     ocr_factory: OcrFactory = field(default_factory=default_ocr_factory)
     """OCR factory to vend OCR engines from"""
+
+    resolver: CredentialResolver | None = None
+
+    secrets: set[str] = field(default_factory=set, repr=False)
 
     stt_factory: SttFactory = field(default_factory=default_stt_factory)
     """STT factory to vend speech-to-text engines from"""
@@ -300,8 +306,8 @@ class PipelineRunner:
                     return failed
                 return result
         except Exception as e:
-            traceback.print_exception(e)
-            return StepResult(status=StepStatus.FAILURE, error=str(e))
+            print(redact(ctx, "".join(traceback.format_exception(e))), file=sys.stderr)
+            return StepResult(status=StepStatus.FAILURE, error=redact(ctx, str(e)))
         finally:
             _CURRENT_STEP.reset(token)
 
@@ -499,7 +505,11 @@ def _resolve_step_kwargs(cls: type, conf: dict[str, Any], resources: dict[str, A
         sig = inspect.signature(cls.__init__)
     except (ValueError, TypeError):
         return {}
-    return {p: conf[p] if p in conf else resources[p] for p in sig.parameters if p != "self" and (p in conf or p in resources)}
+    var_keyword = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if not var_keyword and (unknown := set(conf) - set(sig.parameters)):
+        raise ValueError(f"Unknown config keys for step {cls.__name__}: {sorted(unknown)}. Check the spelling.")
+    kwargs = {p: conf[p] if p in conf else resources[p] for p in sig.parameters if p != "self" and (p in conf or p in resources)}
+    return {**kwargs, **conf} if var_keyword else kwargs
 
 
 class KnowledgeBaseAdapter:

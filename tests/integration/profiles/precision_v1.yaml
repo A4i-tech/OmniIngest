@@ -1,7 +1,7 @@
 pipeline_id: precision_v1
 domain_profile: generic
 input_modality: document
-description: "High-precision pipeline with small chunks and large embedding dimensions"
+description: "High-precision pipeline with small chunks and a large embedding model"
 steps:
   - agent: text
   - agent: sentence_chunking
@@ -10,5 +10,3 @@ steps:
   - agent: embedding
     config:
       model: "openai:text-embedding-3-large"
-      dimensions: 1024
-      batch_size: 10

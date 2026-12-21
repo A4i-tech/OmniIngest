@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 from ..core.config import settings
 from ..core.content import image_marker, markdown_content, page_items, page_text, replace_marker
+from ..core.credentials import resolve
 from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import OcrBuilderParams, OcrOutputFormat
 from ..pdf import PDFIUM, Pdf, Rect, area, intersect, visible_regions
@@ -162,7 +163,8 @@ class DropTextFiguresAgent(BaseModel, Step):
         by_content = {id(item.content): (page, item) for page, item in remaining}
         if len(by_content) != len(remaining):
             raise RuntimeError("Two figures share the same content object, so their OCR results cannot be told apart.")
-        ocr = ctx.ocr_factory(self.engine, OcrBuilderParams(ctx=ctx, format=OcrOutputFormat.MARKDOWN, concurrency=self.concurrency))
+        choice = resolve(ctx, None, engine=self.engine)
+        ocr = ctx.ocr_factory(choice.engine, OcrBuilderParams(ctx=ctx, format=OcrOutputFormat.MARKDOWN, concurrency=self.concurrency, model=choice.model, api_key=choice.api_key, base_url=choice.base_url))
 
         async def contents():
             for _, item in remaining:
