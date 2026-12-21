@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import io
 import math
+import re
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
@@ -106,6 +107,16 @@ def _lines(positions: Iterable[float]) -> int:
     # Rule positions within 3 pt count as one line, as in PyMuPDF snapping
     ordered = sorted(positions)
     return sum(b - a > 3 for a, b in zip(ordered, ordered[1:], strict=False)) + 1 if ordered else 0
+
+
+def _snap(positions: Iterable[float]) -> list[float]:
+    groups: list[list[float]] = []
+    for position in sorted(positions):
+        if groups and position - groups[-1][-1] <= 3:
+            groups[-1].append(position)
+        else:
+            groups.append([position])
+    return [sum(group) / len(group) for group in groups]
 
 
 def _mul(m: Matrix, n: Matrix) -> Matrix:
@@ -445,10 +456,21 @@ class Page:
         # PDFium types some image-painted shapes as shading objects, so count them as images
         return boxes + [self._box(*o.get_bounds()) for o in self._objects(raw.FPDF_PAGEOBJ_SHADING)]
 
+    def word_boxes(self) -> list[tuple[str, Rect]]:
+        textpage = self._page.get_textpage()
+        words = []
+        for match in re.finditer(r"\w+", textpage.get_text_range()):
+            boxes = [self._box(*textpage.get_charbox(index)) for index in range(match.start(), match.end())]
+            words.append((match.group().lower(), (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))))
+        return words
+
     def drawing_clusters(self) -> list[Rect]:
         return _cluster(self._path_boxes(), 3)
 
     def table_boxes(self) -> list[Rect]:
+        return [box for box, _, _ in self.table_grids()]
+
+    def table_grids(self) -> list[tuple[Rect, list[float], list[float]]]:
         h: list[Rect] = []
         v: list[Rect] = []
         for o, m in self._nested(raw.FPDF_PAGEOBJ_PATH):
@@ -467,7 +489,7 @@ class Page:
             rows = [e[1] for e in hs if _lines(x[0] for x in vs if e[0] - 1 <= x[0] <= e[2] + 1 and x[1] - 1 <= e[1] <= x[3] + 1) >= 3]
             cols = [e[0] for e in vs if _lines(y[1] for y in hs if e[1] - 1 <= y[1] <= e[3] + 1 and y[0] - 1 <= e[0] <= y[2] + 1) >= 3]
             if _lines(rows) >= 3 and _lines(cols) >= 3:
-                tables.append(box)
+                tables.append((box, _snap(rows), _snap(cols)))
         return tables
 
     def render_png(self, clip: Rect, dpi: int) -> bytes:

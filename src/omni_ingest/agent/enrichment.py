@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -14,6 +15,7 @@ from datamodel_code_generator.dynamic import generate_dynamic_models
 from pydantic import BaseModel, Field, PositiveInt
 from pydantic_ai import BinaryContent, ModelRetry, NativeOutput, RunContext, ToolDefinition
 from pydantic_ai.capabilities import Hooks
+from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
 
 if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
@@ -23,6 +25,8 @@ from ..core.model import AgentMixin, ByteContent, JqExpression, KnowledgeItem, S
 from ..core.speech import SpeechFormat, TTSBuilderParams
 from ..core.tracing import trace_scope
 from ..port.translator import create_translator
+
+logger = logging.getLogger(__name__)
 
 
 def _assign(doc: dict[str, Any], path: str, output: Any) -> dict[str, Any]:
@@ -101,6 +105,7 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
     mode: Literal["direct", "buffered"] = Field(default="direct", description="How selected input is supplied to the model")
     assertions: list[ExtractAssertion] = Field(default_factory=list, description="LLM retry assertions")
     concurrency: PositiveInt = Field(default=1, description="Maximum number of selected documents to extract concurrently")
+    on_error: JqExpression | None = Field(default=None, description="jq expression giving the output when the model fails on a document, run on the document plus an error object; the failure is recorded in metadata.step_errors")
 
     def _output_type(self, item: Any) -> type[BaseModel]:
         output = self.json_schema if isinstance(self.json_schema, dict) else jq.compile(self.json_schema).input_value(item).first()
@@ -201,7 +206,16 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
             page = item.metadata.get("page") if item is not None else None
             async with agent:
                 with trace_scope(page=page):
-                    res = await agent.run(user_prompt, deps=ExtractAgentDeps(cursor=0, buffered_ids=tuple(item_ids)))
+                    try:
+                        res = await agent.run(user_prompt, deps=ExtractAgentDeps(cursor=0, buffered_ids=tuple(item_ids)))
+                    except (ModelHTTPError, UnexpectedModelBehavior) as exc:
+                        status = getattr(exc, "status_code", None)
+                        if self.on_error is None or status in (401, 403):
+                            raise
+                        error = {"error": type(exc).__name__, "status": status, "detail": str(exc)[:500]}
+                        logger.warning("extract degraded page=%s path=%s %s", page, self.path, error)
+                        ingestion_ctx.metadata.setdefault("step_errors", []).append({"item": item_doc.get("id"), "page": page, "path": self.path, **error})
+                        return item_doc, jq.compile(self.on_error).input_value({**item_doc, "error": error}).first()
             return item_doc, res.output.model_dump(mode="json")["output"]
 
 

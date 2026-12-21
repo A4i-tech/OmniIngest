@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
+import math
 import re
 import string
 import uuid
@@ -26,6 +28,7 @@ from .page import page_source
 
 DPI = 240
 COVERED_SHARE = 0.5
+logger = logging.getLogger(__name__)
 CODE_READ_TIMEOUT = 30
 TOP_SHARE = 0.25
 QR_SHARE = 0.3
@@ -75,7 +78,11 @@ async def _read_codes_of(ctx: IngestionContext[ResolvedResource], figure: Knowle
         except ImportError as e:
             raise RuntimeError("This step requires the optional zxing-cpp package. Install it with `pip install omni-ingest[codes]`.") from e
         image = Image.open(io.BytesIO(data))
-        return image, zxingcpp.read_barcodes(image)
+        try:
+            return image, zxingcpp.read_barcodes(image)
+        except (ValueError, RuntimeError):
+            logger.warning("Reading the codes in figure %s failed; keeping it as a figure.", figure.id, exc_info=True)
+            return image, []
     try:
         # wait_for stops waiting after the timeout; the zxing thread keeps running.
         image, codes = await asyncio.wait_for(asyncio.to_thread(read, await figure.content.read(ctx)), CODE_READ_TIMEOUT)
@@ -130,6 +137,149 @@ class RecoverFiguresAgent(BaseModel, Step):
             page.metadata["recovered_figures"] = [*page.metadata.get("recovered_figures", []), *recovered]
         ctx.items = [*ctx.items, *added]
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"recovered": len(added)})
+
+
+def _grids(data: bytes) -> tuple[list[tuple[Rect, list[float], list[float]]], float]:
+    with Pdf.open(data) as pdf:
+        pdf_page = pdf.page(0)
+        return pdf_page.table_grids(), pdf_page.rect[2]
+
+
+def _band(edges: list[float], position: float) -> int | None:
+    return next((i for i, (low, high) in enumerate(zip(edges, edges[1:], strict=False)) if low <= position < high), None)
+
+
+WORD = re.compile(r"\w+")
+
+
+def _words_of(data: bytes) -> tuple[list[tuple[str, Rect]], float]:
+    with Pdf.open(data) as pdf:
+        pdf_page = pdf.page(0)
+        return pdf_page.word_boxes(), pdf_page.rect[2]
+
+
+def _locate(strings: list[str], source: list[tuple[str, Rect]]) -> Rect | None:
+    words = WORD.findall(" ".join(strings).lower())
+    size = min(3, len(words))
+    if not size:
+        return None
+    windows: dict[tuple[str, ...], list[int]] = {}
+    for start in range(len(source) - size + 1):
+        windows.setdefault(tuple(word for word, _ in source[start : start + size]), []).append(start)
+    boxes = [
+        source[position][1]
+        for start in range(len(words) - size + 1)
+        if len(found := windows.get(tuple(words[start : start + size]), [])) == 1
+        for position in range(found[0], found[0] + size)
+    ]
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)) if boxes else None
+
+
+def _gaps(items: list[tuple[int, Rect]], axis: int) -> list[list[tuple[int, Rect]]]:
+    groups: list[list[tuple[int, Rect]]] = []
+    reach = -math.inf
+    for item in sorted(items, key=lambda entry: entry[1][axis]):
+        if not groups or item[1][axis] > reach:
+            groups.append([])
+        groups[-1].append(item)
+        reach = max(reach, item[1][axis + 2]) if len(groups[-1]) > 1 else item[1][axis + 2]
+    return groups
+
+
+def xy_order(items: list[tuple[int, Rect]]) -> list[int]:
+    if len(items) > 1:
+        for axis in (1, 0):
+            if len(groups := _gaps(items, axis)) > 1:
+                return [index for group in groups for index in xy_order(group)]
+    return [index for index, _ in sorted(items, key=lambda entry: (entry[1][1], entry[1][0]))]
+
+
+class PlaceFiguresAgent(BaseModel, Step):
+    """Put every figure after the text block that precedes it on the source page, from the page's geometry. Text keeps the OCR order."""
+
+    async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
+        pages = page_items(ctx)
+        moved = 0
+        ctx.progress(0, len(pages), "placing figures")
+        for done, page in enumerate(pages, 1):
+            blocks = page.metadata.get("blocks") or []
+            figures = _figures_of(ctx, page)
+            if any(block["type"] == "figure" and not block.get("table_of") for block in blocks):
+                source, width = await asyncio.get_running_loop().run_in_executor(PDFIUM, _words_of, await page_source(page).read(ctx))
+                page.metadata["blocks"], count = self._place(blocks, source, {str(figure.id): _points(figure, width) for figure in figures})
+                moved += count
+            ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
+        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"moved": moved})
+
+    @staticmethod
+    def _place(blocks: list[dict], source: list[tuple[str, Rect]], boxes: dict[str, Rect]) -> tuple[list[dict], int]:
+        figures = [block for block in blocks if block["type"] == "figure" and not block.get("table_of")]
+        located = {}
+        for block in blocks:
+            if block["type"] != "figure" and (box := _locate([block["text"], *block["items"], *block["header"], *(cell for row in block["rows"] for cell in row)], source)):
+                located[block["id"]] = box
+        for figure in figures:
+            if figure["image_id"] not in boxes:
+                raise RuntimeError(f"Figure block {figure['id']} names image {figure['image_id']!r}, which is not an item of the page")
+        items = [(block["id"], located[block["id"]]) for block in blocks if block["id"] in located]
+        rank = {index: position for position, index in enumerate(xy_order([*items, *((figure["id"], boxes[figure["image_id"]]) for figure in figures)]))}
+        after: dict[str, list[dict]] = {}
+        for figure in sorted(figures, key=lambda block: rank[block["id"]]):
+            before = [block["id"] for block in blocks if block["id"] in located and rank[block["id"]] < rank[figure["id"]]]
+            after.setdefault(max(before, key=lambda block_id: rank[block_id]) if before else "", []).append(figure)
+        moving = {figure["id"] for figure in figures}
+        result = list(after.get("", []))
+        for index, block in enumerate(blocks):
+            if block["id"] in moving:
+                continue
+            result.append(block)
+            for figure in after.get(block["id"], []):
+                following = next((candidate for candidate in blocks[index + 1 :] if candidate["id"] not in moving), None)
+                if following is not None and following["id"] not in located:
+                    figure["order_note"] = "figure placed after the last text block the PDF could locate, check its place"
+                result.append(figure)
+        return result, sum(1 for before, after_ in zip(blocks, result, strict=True) if before["id"] != after_["id"])
+
+
+class PlaceTableFiguresAgent(BaseModel, Step):
+    """Put each figure that sits inside a table of the source PDF into that table's cell, using the table's ruled grid."""
+
+    async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
+        pages = page_items(ctx)
+        placed = 0
+        ctx.progress(0, len(pages), "placing table figures")
+        for done, page in enumerate(pages, 1):
+            blocks = page.metadata.get("blocks") or []
+            tables = [block for block in blocks if block["type"] == "table"]
+            figures = _figures_of(ctx, page)
+            if tables and figures:
+                grids, width = await asyncio.get_running_loop().run_in_executor(PDFIUM, _grids, await page_source(page).read(ctx))
+                placed += self._place(blocks, tables, grids, {str(figure.id): _points(figure, width) for figure in figures})
+            ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
+        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"placed": placed})
+
+    @staticmethod
+    def _place(blocks: list[dict], tables: list[dict], grids: list[tuple[Rect, list[float], list[float]]], boxes: dict[str, Rect]) -> int:
+        free = list(grids)
+        placed = 0
+        for table in tables:
+            rows = len(table["rows"]) + bool(table["header"])
+            columns = max([len(table["header"]), *(len(row) for row in table["rows"])])
+            matching = [grid for grid in free if len(grid[1]) - 1 == rows and len(grid[2]) - 1 >= columns]
+            if len(matching) != 1:
+                continue
+            free.remove(matching[0])
+            (x0, y0, x1, y1), row_edges, column_edges = matching[0]
+            for block in blocks:
+                box = boxes.get(block["image_id"]) if block["type"] == "figure" else None
+                if box is None:
+                    continue
+                centre_x, centre_y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+                row, column = _band(row_edges, centre_y), _band(column_edges, centre_x)
+                if x0 <= centre_x <= x1 and y0 <= centre_y <= y1 and row is not None and column is not None and column < columns:
+                    block.update(table_of=table["id"], row=row, col=column)
+                    placed += 1
+        return placed
 
 
 class DropTextFiguresAgent(BaseModel, Step):
@@ -218,6 +368,11 @@ class DropTextFiguresAgent(BaseModel, Step):
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"dropped": len(dropped), "converted": len(converted)})
 
 
+def _link(label: str, url: str) -> str:
+    target = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    return f"[{(label or url).replace('[', chr(92) + '[').replace(']', chr(92) + ']')}]({target})"
+
+
 class DecodeCodesAgent(BaseModel, Step):
     """Replace a figure that holds only QR codes with their links as text, and use other codes as figure alt text. Needs the `codes` extra."""
 
@@ -247,7 +402,6 @@ class DecodeCodesAgent(BaseModel, Step):
         removed = set()
         for item, image, codes in decoded:
             if any(item is figure for figure, _, _ in qr_only):
-                links = "\n".join(code.text for code in codes)
                 corners = [(corner.x, corner.y) for code in codes for corner in (code.position.top_left, code.position.bottom_right)]
                 covered = area((
                     min(x for x, _ in corners),
@@ -265,8 +419,13 @@ class DecodeCodesAgent(BaseModel, Step):
                             continue
                         if page_id not in matched_pages:
                             matched_pages.append(page_id)
+                        caption = " ".join(block["text"].split()) if alone else ""
+                        links = "\n".join(_link(caption, code.text) for code in codes)
                         if alone:
-                            rewritten.append({**block, "type": "paragraph", "text": "\n".join(filter(None, [block["text"], links])), "image_id": ""})
+                            reasons = [block["review_reason"], "link text is the caption attached to the QR code, check that it belongs to it"] if caption else [block["review_reason"]]
+                            rewritten.append(
+                                {**block, "type": "paragraph", "text": links, "image_id": "", "review_needed": block["review_needed"] or bool(caption), "review_reason": "; ".join(filter(None, reasons))}
+                            )
                         else:
                             rewritten += [block, {**block, "id": f"{block['id']}-link", "type": "paragraph", "text": links, "image_id": "", "review_needed": False, "review_reason": ""}]
                     blocks_of[page_id] = rewritten
@@ -286,6 +445,8 @@ class DecodeCodesAgent(BaseModel, Step):
                     lines.append(f"{code.format.name}: {code.text}")
             if lines:
                 alt_texts.append((item, {"alt_text": "\n".join(lines), "review_needed": False, "review_reason": ""}))
+            elif (item.metadata.get("figure_kind") or {}).get("kind") == "code":
+                alt_texts.append((item, {"alt_text": "", "review_needed": True, "review_reason": "QR code could not be read"}))
         contents = {}
         for page_id, figure_ids in stripped.items():
             text = await page_text(ctx, pages[page_id])

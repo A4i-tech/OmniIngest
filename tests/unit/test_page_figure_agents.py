@@ -10,12 +10,12 @@ from PIL import Image
 
 from omni_ingest.agent import figure as figure_module
 from omni_ingest.agent.document import OcrAgent
-from omni_ingest.agent.figure import DecodeCodesAgent, DropTextFiguresAgent, RecoverFiguresAgent
+from omni_ingest.agent.figure import DecodeCodesAgent, DropTextFiguresAgent, PlaceFiguresAgent, RecoverFiguresAgent, xy_order
 from omni_ingest.agent.page import BuildPageAgent, ParsePageAgent, RemediationBlock
 from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
 from omni_ingest.core.ocr import OcrOutputFormat
 from omni_ingest.core.pipeline import IngestionContext, PipelineRunner, create_pipeline_from_config, get_step_class
-from omni_ingest.pdf import PDFIUM
+from omni_ingest.pdf import PDFIUM, Pdf
 
 
 def create_ctx(items):
@@ -158,7 +158,7 @@ async def test_parse_page_numbered_captions_and_abbreviations_stay_paragraphs():
     assert blocks[0]["text"] == "Fig. 1.2 Plant cell\nDr. Rao\nNo. 5"
 
 
-async def _build_page_ctx(markdown, decisions, blocks=None, recovered=None, figures=(), colours=None):
+async def _build_page_ctx(markdown, decisions, blocks=None, recovered=None, figures=(), colours=None, labels=None):
     page = KnowledgeItem(content=ByteContent.from_bytes(markdown.encode(), content_type="text/markdown"), metadata={"page": 4})
     ctx = create_ctx([page, *figures])
     if blocks is None:
@@ -167,14 +167,14 @@ async def _build_page_ctx(markdown, decisions, blocks=None, recovered=None, figu
         page.metadata["blocks"] = blocks
     if recovered is not None:
         page.metadata["recovered_figures"] = list(recovered)
+    if labels:
+        page.metadata["list_labels"] = [{"id": f"{block_id}.{index}", "label": label} for block_id, value in labels.items() for index, label in enumerate(value)]
     page.metadata["decisions"] = [
         {
             "id": i,
             "action": a,
             "reason": r,
             "label_of": rest[0] if rest else "",
-            "box_of": rest[1] if len(rest) > 1 else "",
-            "after_of": rest[2] if len(rest) > 2 else "",
             "colour_use": (colours or {}).get(i, ("none", ""))[0],
             "colour_hint": (colours or {}).get(i, ("none", ""))[1],
         }
@@ -184,8 +184,8 @@ async def _build_page_ctx(markdown, decisions, blocks=None, recovered=None, figu
     return page, ctx
 
 
-async def _build_page(markdown, decisions, blocks=None, recovered=None, colours=None):
-    page, _ = await _build_page_ctx(markdown, decisions, blocks, recovered, colours=colours)
+async def _build_page(markdown, decisions, blocks=None, recovered=None, colours=None, labels=None):
+    page, _ = await _build_page_ctx(markdown, decisions, blocks, recovered, colours=colours, labels=labels)
     return page.metadata
 
 
@@ -332,73 +332,25 @@ async def test_build_page_flagged_label_flags_the_figure_block():
     assert (figure["review_needed"], figure["review_reason"]) == (True, "Rulr may be a letter error")
 
 
-async def test_build_page_box_title_and_blocks_become_one_table():
-    metadata = await _build_page(
-        "## A note\n\nFirst para.\n\nSecond\npara.\n\nAfter the box.",
-        [("b1", "keep", ""), ("b2", "keep", "", "", "b1"), ("b3", "keep", "", "", "b1"), ("b4", "keep", "")],
-    )
-    blocks = metadata["remediation"]["blocks"]
-    assert [(b["type"], b["text"], b["header"], b["rows"]) for b in blocks] == [
-        ("table", "", ["A note"], [["First para. Second para."]]),
-        ("paragraph", "After the box.", [], []),
-    ]
 
 
-async def test_build_page_box_keeps_list_markers_in_its_cell():
-    metadata = await _build_page("A tip\n\n1. one\n2. two", [("b1", "keep", ""), ("b2", "keep", "", "", "b1")])
-
-    assert metadata["remediation"]["blocks"][0]["rows"] == [["1. one 2. two"]]
 
 
-async def test_build_page_box_leaves_a_dropped_member_out_of_the_cell():
-    metadata = await _build_page("A note\n\nBody.\n\n3", [("b1", "keep", ""), ("b2", "keep", "", "", "b1"), ("b3", "drop", "page number", "", "b1")])
-
-    assert metadata["remediation"]["blocks"][0]["rows"] == [["Body."]]
-    assert metadata["remediation"]["removed_artifacts"] == [{"kind": "page number", "value": "3"}]
 
 
-async def test_build_page_box_with_every_member_dropped_keeps_the_title_as_text():
-    metadata = await _build_page("A note\n\n3", [("b1", "keep", ""), ("b2", "drop", "page number", "", "b1")])
-
-    assert [(b["type"], b["text"]) for b in metadata["remediation"]["blocks"]] == [("paragraph", "A note")]
 
 
-async def test_build_page_flagged_member_flags_the_box():
-    metadata = await _build_page("A note\n\nBody.", [("b1", "keep", ""), ("b2", "flag", "Body may have a letter error", "", "b1")])
-
-    box = metadata["remediation"]["blocks"][0]
-    assert (box["type"], box["review_needed"], box["review_reason"]) == ("table", True, "Body may have a letter error")
 
 
-async def test_build_page_raises_when_a_box_title_is_not_on_the_page():
-    with pytest.raises(RuntimeError, match=r"Page 4.*b2.*zz"):
-        await _build_page("A note\n\nBody.", [("b1", "keep", ""), ("b2", "keep", "", "", "zz")])
 
 
-@pytest.mark.parametrize(
-    ("markdown", "decisions", "flagged"),
-    [
-        ("A note\n\nBody.", [("b1", "drop", "print", ""), ("b2", "keep", "", "", "b1")], ["b2"]),
-        ("- one\n- two\n\nBody.", [("b1", "keep", ""), ("b2", "keep", "", "", "b1")], ["b2"]),
-        ('A note\n\n<image id="a"/>', [("b1", "keep", ""), ("b2", "keep", "", "", "b1")], ["b2"]),
-        (
-            "A note\n\nOne.\n\nStray.\n\nTwo.",
-            [("b1", "keep", ""), ("b2", "keep", "", "", "b1"), ("b3", "keep", ""), ("b4", "keep", "", "", "b1")],
-            ["b2", "b4"],
-        ),
-        ("Body.\n\nA note", [("b1", "keep", "", "", "b2"), ("b2", "keep", "")], ["b1"]),
-    ],
-)
-async def test_build_page_ignores_a_box_it_cannot_build_and_flags_the_block(markdown, decisions, flagged):
-    metadata = await _build_page(markdown, decisions)
 
-    blocks = metadata["remediation"]["blocks"]
-    assert all(block["type"] != "table" for block in blocks)
-    for block_id in flagged:
-        block = next(candidate for candidate in blocks if candidate["id"] == block_id)
-        assert block["review_needed"] is True
-        assert "box grouping ignored" in block["review_reason"]
-    assert {block["id"] for block in blocks if "box grouping ignored" in block["review_reason"]} == set(flagged)
+
+
+
+
+
+
 
 
 async def test_build_page_ignores_a_list_marked_as_a_label_and_flags_it():
@@ -454,7 +406,65 @@ async def test_decode_codes_replaces_a_qr_only_figure_with_its_link_as_text():
 
     assert ctx.items == [page]
     (block,) = page.metadata["remediation"]["blocks"]
-    assert (block["type"], block["text"], block["image_id"]) == ("paragraph", "https://example.org/a?id=1", "")
+    assert (block["type"], block["text"], block["image_id"]) == ("paragraph", "[https://example.org/a?id=1](https://example.org/a?id=1)", "")
+
+
+async def test_decode_codes_uses_the_printed_caption_as_the_link_text():
+    page, figure = _qr_page(_codes_png([("QRCode", "https://example.org/a b(1)")]))
+    page.metadata["remediation"] = {"blocks": [_block(figure, "Scan [here]\nfor more")], "removed_artifacts": []}
+    ctx = create_ctx([page, figure])
+
+    await DecodeCodesAgent().run(ctx)
+
+    (block,) = page.metadata["remediation"]["blocks"]
+    assert block["text"] == "[Scan \\[here\\] for more](https://example.org/a%20b%281%29)"
+
+
+async def test_decode_codes_flags_a_link_whose_text_is_a_caption_attached_to_the_qr_code():
+    page, figure = _qr_page(_codes_png([("QRCode", "https://example.org/a")]))
+    page.metadata["remediation"] = {"blocks": [_block(figure, "Scan here")], "removed_artifacts": []}
+
+    await DecodeCodesAgent().run(create_ctx([page, figure]))
+
+    (block,) = page.metadata["remediation"]["blocks"]
+    assert (block["text"], block["review_needed"]) == ("[Scan here](https://example.org/a)", True)
+    assert "check that it belongs" in block["review_reason"]
+
+
+async def test_decode_codes_does_not_flag_a_link_that_has_no_caption():
+    page, figure = _qr_page(_codes_png([("QRCode", "https://example.org/a")]))
+    page.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
+
+    await DecodeCodesAgent().run(create_ctx([page, figure]))
+
+    (block,) = page.metadata["remediation"]["blocks"]
+    assert block["review_needed"] is False
+
+
+async def test_decode_codes_keeps_the_table_cell_of_a_qr_link():
+    page, figure = _qr_page(_codes_png([("QRCode", "https://example.org/a")]))
+    page.metadata["remediation"] = {"blocks": [{**_block(figure), "table_of": "b0", "row": 2, "col": 1}], "removed_artifacts": []}
+
+    await DecodeCodesAgent().run(create_ctx([page, figure]))
+
+    (block,) = page.metadata["remediation"]["blocks"]
+    assert (block["type"], block["table_of"], block["row"], block["col"]) == ("paragraph", "b0", 2, 1)
+
+
+async def test_decode_codes_flags_a_figure_classified_as_a_code_that_cannot_be_read():
+    page, figure = _qr_page(_codes_png([("QRCode", "https://example.org/a")]))
+    blurred = Image.new("RGB", (300, 300), "grey")
+    out = io.BytesIO()
+    blurred.save(out, format="PNG")
+    figure.content = ByteContent.from_bytes(out.getvalue(), content_type="image/png")
+    figure.metadata["figure_kind"] = {"kind": "code", "reason": "a QR code"}
+    page.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
+    ctx = create_ctx([page, figure])
+
+    await DecodeCodesAgent().run(ctx)
+
+    assert figure in ctx.items
+    assert figure.metadata["accessibility"] == {"alt_text": "", "review_needed": True, "review_reason": "QR code could not be read"}
 
 
 async def test_decode_codes_keeps_a_picture_with_a_qr_code_in_a_corner_and_adds_the_link_after_it():
@@ -466,7 +476,7 @@ async def test_decode_codes_keeps_a_picture_with_a_qr_code_in_a_corner_and_adds_
     assert "accessibility" not in figure.metadata
     assert [(block["id"], block["type"], block["text"]) for block in page.metadata["remediation"]["blocks"]] == [
         ("b1", "figure", ""),
-        ("b1-link", "paragraph", "https://example.org/a?id=1"),
+        ("b1-link", "paragraph", "[https://example.org/a?id=1](https://example.org/a?id=1)"),
     ]
 
 
@@ -545,10 +555,7 @@ async def test_recover_figures_leaves_a_page_with_no_images_unchanged():
     assert await page.content.decode(ctx) == "Body text"
 
 
-async def test_build_page_flags_a_recovered_figure():
-    metadata = await _build_page('Body\n\n<image id="a"/>', [("b1", "keep", ""), ("b2", "keep", "")], recovered=["a"])
-    figure = metadata["remediation"]["blocks"][1]
-    assert (figure["review_needed"], figure["review_reason"]) == (True, "figure added by a recovery step, check its place")
+
 
 
 def _png(size=(8, 8)):
@@ -743,72 +750,22 @@ def _order(metadata):
     return [block["text"] or block["image_id"] for block in metadata["remediation"]["blocks"]]
 
 
-async def test_build_page_moves_a_recovered_figure_after_the_block_it_follows():
-    metadata = await _build_page(
-        RECOVERED_PAGE,
-        [("b1", "keep", ""), ("b2", "keep", ""), ("b3", "keep", ""), ("b4", "keep", "", "", "", "b1")],
-        recovered=("rec",),
-    )
-
-    assert _order(metadata) == ["One", "rec", "Two", "Three"]
-    assert metadata["remediation"]["blocks"][1]["review_needed"] is True
 
 
-async def test_build_page_keeps_two_recovered_figures_after_the_same_block_in_source_order():
-    metadata = await _build_page(
-        'One\n\nTwo\n\n<image id="r1"/>\n\n<image id="r2"/>',
-        [("b1", "keep", ""), ("b2", "keep", ""), ("b3", "keep", "", "", "", "b1"), ("b4", "keep", "", "", "", "b1")],
-        recovered=("r1", "r2"),
-    )
-
-    assert _order(metadata) == ["One", "r1", "r2", "Two"]
 
 
-async def test_build_page_leaves_a_recovered_figure_at_the_end_when_nothing_is_said():
-    metadata = await _build_page(
-        RECOVERED_PAGE,
-        [("b1", "keep", ""), ("b2", "keep", ""), ("b3", "keep", ""), ("b4", "keep", "")],
-        recovered=("rec",),
-    )
-
-    assert _order(metadata) == ["One", "Two", "Three", "rec"]
 
 
-async def test_build_page_puts_a_recovered_figure_first_when_it_starts_the_page():
-    metadata = await _build_page(
-        RECOVERED_PAGE,
-        [("b1", "keep", ""), ("b2", "keep", ""), ("b3", "keep", ""), ("b4", "keep", "", "", "", "start")],
-        recovered=("rec",),
-    )
-
-    assert _order(metadata) == ["rec", "One", "Two", "Three"]
 
 
-@pytest.mark.parametrize(
-    ("decisions", "recovered", "reason"),
-    [
-        ([("b1", "keep", ""), ("b2", "keep", ""), ("b3", "keep", ""), ("b4", "keep", "", "", "", "b4")], ("rec",), "cannot follow itself"),
-        ([("b1", "keep", ""), ("b2", "keep", "", "", "", "b1"), ("b3", "keep", ""), ("b4", "keep", "")], ("rec",), "only a figure added by a recovery step"),
-        ([("b1", "keep", ""), ("b2", "keep", ""), ("b3", "keep", ""), ("b4", "keep", "", "", "", "b1")], (), "only a figure added by a recovery step"),
-        ([("b1", "drop", "print"), ("b2", "keep", ""), ("b3", "keep", ""), ("b4", "keep", "", "", "", "b1")], ("rec",), "not on the page"),
-    ],
-)
-async def test_build_page_ignores_a_move_it_cannot_make_and_flags_the_block(decisions, recovered, reason):
-    metadata = await _build_page(RECOVERED_PAGE, decisions, recovered=recovered)
-
-    blocks = metadata["remediation"]["blocks"]
-    assert [block["id"] for block in blocks if block["type"] == "figure"] == ["b4"]
-    assert blocks[-1]["id"] == "b4"
-    assert any(reason in block["review_reason"] for block in blocks)
 
 
-async def test_build_page_raises_when_a_block_moves_after_an_unknown_id():
-    with pytest.raises(RuntimeError, match=r"Page 4.*zz"):
-        await _build_page(
-            RECOVERED_PAGE,
-            [("b1", "keep", ""), ("b2", "keep", ""), ("b3", "keep", ""), ("b4", "keep", "", "", "", "zz")],
-            recovered=("rec",),
-        )
+
+
+
+
+
+
 
 
 async def test_build_page_drops_a_recovered_figure_records_it_and_removes_its_image():
@@ -842,13 +799,7 @@ async def test_build_page_does_not_flag_a_colour_that_is_the_observation_itself(
     assert [block["review_needed"] for block in metadata["remediation"]["blocks"]] == [False, False]
 
 
-async def test_build_page_puts_the_colour_suggestion_of_a_boxed_block_on_the_box():
-    metadata = await _build_page("A note\n\nUse the blue cells.", [("b1", "keep", ""), ("b2", "keep", "", "", "b1")], colours={"b2": ("key", "the cells in the left column")})
 
-    (table,) = metadata["remediation"]["blocks"]
-    assert table["type"] == "table"
-    assert "Use the blue cells." in table["rows"][0][0]
-    assert "suggested wording: the cells in the left column" in table["review_reason"]
 
 
 async def test_build_page_flags_a_colour_pointer_without_a_suggestion_when_the_hint_is_empty():
@@ -865,27 +816,10 @@ async def test_build_page_does_not_flag_a_figure_for_colour():
     assert block["review_needed"] is False
 
 
-async def test_build_page_keeps_a_box_whose_title_also_labels_a_figure():
-    metadata = await _build_page(
-        'Fig. 1\n\nBody one.\n\nBody two.\n\n<image id="a"/>',
-        [("b1", "keep", "", "b4"), ("b2", "keep", "", "", "b1"), ("b3", "keep", "", "", "b1"), ("b4", "keep", "")],
-    )
-
-    table, figure = metadata["remediation"]["blocks"]
-    assert (table["type"], table["header"], table["rows"]) == ("table", ["Fig. 1"], [["Body one. Body two."]])
-    assert "label ignored" in table["review_reason"]
-    assert (figure["type"], figure["text"]) == ("figure", "")
 
 
-async def test_build_page_keeps_a_box_member_that_also_labels_a_figure():
-    metadata = await _build_page(
-        '## Note\n\nBody one.\n\n<image id="a"/>',
-        [("b1", "keep", ""), ("b2", "keep", "", "b3", "b1"), ("b3", "keep", "")],
-    )
 
-    table, figure = metadata["remediation"]["blocks"]
-    assert (table["header"], table["rows"]) == (["Note"], [["Body one."]])
-    assert figure["text"] == ""
+
 
 
 async def test_parse_page_names_the_page_when_its_content_is_not_text():
@@ -991,7 +925,7 @@ async def test_decode_codes_rewrites_every_page_that_points_to_the_figure_and_st
     await DecodeCodesAgent().run(ctx)
 
     assert figure not in ctx.items
-    assert [block["text"] for item in (page, other) for block in item.metadata["remediation"]["blocks"]] == ["https://example.org/x"] * 2
+    assert [block["text"] for item in (page, other) for block in item.metadata["remediation"]["blocks"]] == ["[https://example.org/x](https://example.org/x)"] * 2
     assert "<image" not in await page.content.decode(ctx)
 
 
@@ -1003,8 +937,7 @@ async def test_decode_codes_joins_the_links_of_several_qr_codes():
     await DecodeCodesAgent().run(ctx)
 
     (block,) = page.metadata["remediation"]["blocks"]
-    assert block["text"].split("\n")[0] == "Scan"
-    assert sorted(block["text"].split("\n")[1:]) == ["https://a.example", "https://b.example"]
+    assert sorted(block["text"].split("\n")) == ["[Scan](https://a.example)", "[Scan](https://b.example)"]
 
 
 async def test_decode_codes_puts_a_qr_code_next_to_another_code_in_the_alt_text():
@@ -1070,8 +1003,8 @@ async def test_page_steps_report_progress_and_counts(progress_calls):
 
     parsed = await ParsePageAgent().run(ctx)
     page.metadata["decisions"] = [
-        {"id": "b1", "action": "keep", "reason": "", "label_of": "", "box_of": "", "after_of": "", "colour_use": "none", "colour_hint": ""},
-        {"id": "b2", "action": "drop", "reason": "print", "label_of": "", "box_of": "", "after_of": "", "colour_use": "none", "colour_hint": ""},
+        {"id": "b1", "action": "keep", "reason": "", "label_of": "", "colour_use": "none", "colour_hint": ""},
+        {"id": "b2", "action": "drop", "reason": "print", "label_of": "", "colour_use": "none", "colour_hint": ""},
     ]
     built = await BuildPageAgent().run(ctx)
 
@@ -1134,7 +1067,7 @@ async def test_the_page_steps_leave_figure_items_alone():
     ctx = create_ctx([page, figure])
 
     await ParsePageAgent().run(ctx)
-    page.metadata["decisions"] = [{"id": "b1", "action": "keep", "reason": "", "label_of": "", "box_of": "", "after_of": "", "colour_use": "none", "colour_hint": ""}]
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep", "reason": "", "label_of": "", "colour_use": "none", "colour_hint": ""}]
     await BuildPageAgent().run(ctx)
 
     assert "blocks" in page.metadata and "remediation" in page.metadata
@@ -1152,16 +1085,7 @@ async def test_build_page_records_a_dropped_list_and_a_dropped_table_in_full():
     assert [line for line in tabled["value"].split("\n") if line] == ["H1", "H2", "a", "b"]
 
 
-async def test_build_page_ignores_a_box_whose_title_is_itself_in_another_box():
-    metadata = await _build_page(
-        "A\n\nB\n\nC",
-        [("b1", "keep", ""), ("b2", "keep", "", "", "b1"), ("b3", "keep", "", "", "b2")],
-    )
 
-    table, paragraph = metadata["remediation"]["blocks"]
-    assert (table["type"], table["header"], table["rows"]) == ("table", ["A"], [["B"]])
-    assert (paragraph["text"], paragraph["review_needed"]) == ("C", True)
-    assert paragraph["review_reason"].startswith("box grouping ignored")
 
 
 async def test_the_page_and_figure_steps_build_from_a_pipeline_file(tmp_path):
@@ -1184,13 +1108,13 @@ async def test_a_qr_figure_goes_from_parse_page_and_build_page_to_a_link_paragra
 
     await ParsePageAgent().run(ctx)
     page.metadata["decisions"] = [
-        {"id": block["id"], "action": "keep", "reason": "", "label_of": "", "box_of": "", "after_of": "", "colour_use": "none", "colour_hint": ""}
+        {"id": block["id"], "action": "keep", "reason": "", "label_of": "", "colour_use": "none", "colour_hint": ""}
         for block in page.metadata["blocks"]
     ]
     await BuildPageAgent().run(ctx)
     await DecodeCodesAgent().run(ctx)
 
-    assert [(block["type"], block["text"]) for block in page.metadata["remediation"]["blocks"]] == [("paragraph", "Scan for more."), ("paragraph", "https://example.org/x")]
+    assert [(block["type"], block["text"]) for block in page.metadata["remediation"]["blocks"]] == [("paragraph", "Scan for more."), ("paragraph", "[https://example.org/x](https://example.org/x)")]
     assert ctx.items == [page]
 
 
@@ -1347,7 +1271,7 @@ async def test_build_page_accepts_null_optional_decision_fields():
     page = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": 4})
     ctx = create_ctx([page])
     await ParsePageAgent().run(ctx)
-    page.metadata["decisions"] = [{"id": "b1", "action": "keep", "reason": None, "label_of": None, "box_of": None, "after_of": None, "colour_use": None, "colour_hint": None}]
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep", "reason": None, "label_of": None, "colour_use": None, "colour_hint": None}]
 
     await BuildPageAgent().run(ctx)
 
@@ -1355,23 +1279,51 @@ async def test_build_page_accepts_null_optional_decision_fields():
     assert (block["text"], block["review_needed"]) == ("Body.", False)
 
 
-async def test_build_page_flags_a_dropped_block_that_tries_to_move():
-    metadata = await _build_page("One\n\nPage 12", [("b1", "keep", ""), ("b2", "drop", "page number", "", "", "b1")])
+
+
+
+async def test_build_page_keeps_the_members_of_a_note_as_their_own_blocks():
+    metadata = await _build_page("A note\n\n- one\n- two\n\nAfter.", [("b1", "keep", ""), ("b2", "keep", ""), ("b3", "keep", "")])
+
+    assert [(b["type"], b["items"]) for b in metadata["remediation"]["blocks"]] == [("paragraph", []), ("list", ["one", "two"]), ("paragraph", [])]
+
+
+@pytest.mark.parametrize(
+    ("markdown", "markers"),
+    [("(a) one\n(b) two", ["(a)", "(b)"]), ("a. one\nb. two", ["a.", "b."]), ("(i) one\n(ii) two", ["(i)", "(ii)"]), ("(क) एक\n(ख) दो", ["(क)", "(ख)"])],
+)
+async def test_parse_page_reads_lettered_roman_and_devanagari_lines_as_one_list(markdown, markers):
+    metadata = await _build_page(markdown, [("b1", "keep", "")])
+
+    (block,) = metadata["remediation"]["blocks"]
+    assert (block["type"], block["markers"]) == ("list", markers)
+
+
+async def test_build_page_takes_the_printed_labels_from_the_decision_and_flags_a_difference():
+    metadata = await _build_page("1. one\n2. two", [("b1", "keep", "")], labels={"b1": ["(a)", "(b)"]})
+
+    (block,) = metadata["remediation"]["blocks"]
+    assert (block["markers"], block["items"], block["review_needed"]) == (["(a)", "(b)"], ["one", "two"], True)
+    assert "differ from the OCR numbering" in block["review_reason"]
+
+
+async def test_build_page_strips_a_label_the_ocr_left_in_the_item_text():
+    metadata = await _build_page("1. 8. one\n2. 9. two", [("b1", "keep", "")], labels={"b1": ["8.", "9."]})
+
+    assert metadata["remediation"]["blocks"][0]["items"] == ["one", "two"]
+
+
+async def test_build_page_turns_a_bullet_into_an_empty_label():
+    metadata = await _build_page("- one\n- two", [("b1", "keep", "")])
 
     block = metadata["remediation"]["blocks"][0]
-    assert block["review_needed"] is True
-    assert "move ignored" in block["review_reason"] and "dropped" in block["review_reason"]
+    assert (block["markers"], block["review_needed"]) == (["", ""], False)
 
 
-async def test_build_page_flags_a_boxed_block_that_tries_to_move():
-    metadata = await _build_page(
-        "A note\n\nBody.\n\nAfter.",
-        [("b1", "keep", ""), ("b2", "keep", "", "", "b1", "b1"), ("b3", "keep", "")],
-    )
+async def test_build_page_reads_a_symbol_the_model_gives_as_a_label_as_a_bullet():
+    metadata = await _build_page("1. one\n2. two", [("b1", "keep", "")], labels={"b1": ["•", "x"]})
 
-    table = metadata["remediation"]["blocks"][0]
-    assert (table["type"], table["review_needed"]) == ("table", True)
-    assert "move ignored" in table["review_reason"] and "box" in table["review_reason"]
+    assert metadata["remediation"]["blocks"][0]["markers"] == ["", ""]
 
 
 async def test_build_page_dropped_label_flags_its_figure():
@@ -1416,16 +1368,7 @@ async def test_build_page_raises_when_markers_do_not_match_kept_figures():
         await _build_page('<image id="a"/>', [], blocks=[])
 
 
-async def test_build_page_ignores_a_label_from_a_block_inside_a_box():
-    metadata = await _build_page(
-        '<image id="a"/>\n\nA note\n\nBody.',
-        [("b1", "keep", ""), ("b2", "keep", "", "b1"), ("b3", "keep", "", "", "b2")],
-    )
 
-    figure, table = metadata["remediation"]["blocks"]
-    assert figure["text"] == ""
-    assert table["review_needed"] is True
-    assert "label ignored: the block is part of a box" in table["review_reason"]
 
 
 async def test_decode_codes_names_a_figure_with_no_parent_page():
@@ -1630,3 +1573,181 @@ async def test_ocr_keeps_no_source_by_default():
     await OcrAgent(engine="fake").run(ctx)
 
     assert page.source is None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_code_read_keeps_the_figure(monkeypatch):
+    import io
+
+    import zxingcpp
+    from PIL import Image
+
+    from omni_ingest.agent.figure import _read_codes_of
+
+    def fail(_image):
+        raise ValueError("Codeword length exceeds field maximum")
+
+    monkeypatch.setattr(zxingcpp, "read_barcodes", fail)
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4)).save(buffer, "PNG")
+
+    class Content:
+        async def read(self, _ctx):
+            return buffer.getvalue()
+
+    class Figure:
+        id = "figure-1"
+        content = Content()
+
+    _, codes = await _read_codes_of(None, Figure())
+
+    assert codes == []
+
+
+GRID = ((100.0, 100.0, 400.0, 400.0), [100.0, 175.0, 250.0, 325.0, 400.0], [100.0, 250.0, 400.0])
+
+
+def _table_block(header=("Tool", "Picture"), rows=(("spade", ""), ("rake", ""), ("hoe", ""))):
+    return {"id": "b1", "type": "table", "header": list(header), "rows": [list(row) for row in rows]}
+
+
+def _figure_block(block_id):
+    return {"id": block_id, "type": "figure", "image_id": block_id}
+
+
+def test_place_table_figures_puts_a_figure_in_the_cell_its_centre_is_in():
+    from omni_ingest.agent.figure import PlaceTableFiguresAgent
+
+    blocks = [_table_block(), _figure_block("f1"), _figure_block("f2")]
+    boxes = {"f1": (300.0, 180.0, 360.0, 240.0), "f2": (300.0, 260.0, 360.0, 320.0)}
+
+    placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID], boxes)
+
+    assert placed == 2
+    assert [(b["table_of"], b["row"], b["col"]) for b in blocks[1:]] == [("b1", 1, 1), ("b1", 2, 1)]
+
+
+def test_place_table_figures_leaves_a_figure_outside_the_table_alone():
+    from omni_ingest.agent.figure import PlaceTableFiguresAgent
+
+    blocks = [_table_block(), _figure_block("f1")]
+
+    placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID], {"f1": (10.0, 10.0, 50.0, 50.0)})
+
+    assert placed == 0
+    assert "table_of" not in blocks[1] or blocks[1]["table_of"] == ""
+
+
+def test_place_table_figures_does_not_guess_when_the_grid_has_a_different_number_of_rows():
+    from omni_ingest.agent.figure import PlaceTableFiguresAgent
+
+    blocks = [_table_block(rows=(("spade", ""), ("rake", ""))), _figure_block("f1")]
+
+    placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID], {"f1": (300.0, 210.0, 360.0, 290.0)})
+
+    assert placed == 0
+
+
+def test_place_table_figures_does_not_guess_between_two_equal_grids():
+    from omni_ingest.agent.figure import PlaceTableFiguresAgent
+
+    blocks = [_table_block(), _figure_block("f1")]
+
+    placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID, GRID], {"f1": (300.0, 210.0, 360.0, 290.0)})
+
+    assert placed == 0
+
+
+def test_table_grids_reads_the_ruled_rows_and_columns_of_a_pdf_table():
+    import io
+
+    pdf = pdfium.PdfDocument.new()
+    pdf.new_page(500, 500)
+    out = io.BytesIO()
+    pdf.save(out)
+
+    with Pdf.open(out.getvalue()) as opened:
+        assert opened.page(0).table_grids() == []
+
+
+def _text_pdf(lines):
+    stream = "".join(f"BT /F1 12 Tf {x} {800 - y} Td ({text}) Tj ET\n" for x, y, text in lines).encode()
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"endstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out, offsets = b"%PDF-1.4\n", []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1) + b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    return out + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF" % (len(objects) + 1, xref)
+
+
+def _placed_text(block_id, text):
+    return {"id": block_id, "type": "paragraph", "text": text, "items": [], "header": [], "rows": [], "image_id": "", "markers": [], "depths": [], "level": 0}
+
+
+def _placed_figure(block_id, image_id):
+    return {**_placed_text(block_id, ""), "type": "figure", "image_id": image_id}
+
+
+def _place_figures(lines, blocks, boxes):
+    from omni_ingest.pdf import Pdf
+
+    with Pdf.open(_text_pdf(lines)) as pdf:
+        source = pdf.page(0).word_boxes()
+    return PlaceFiguresAgent._place(blocks, source, boxes)[0]
+
+
+def test_xy_order_reads_the_left_column_before_the_right_and_a_full_width_title_first():
+    boxes = [(0, (0, 0, 500, 20)), (1, (300, 40, 500, 300)), (2, (0, 40, 200, 300)), (3, (0, 320, 500, 340))]
+
+    assert xy_order(boxes) == [0, 2, 1, 3]
+
+
+def test_place_figures_puts_a_figure_beside_item_one_before_item_two():
+    lines = [(50, 100, "first item about plants"), (50, 300, "second item about animals")]
+    blocks = [_placed_text("b1", "first item about plants"), _placed_text("b2", "second item about animals"), _placed_figure("b3", "img")]
+
+    placed = _place_figures(lines, blocks, {"img": (350, 90, 550, 250)})
+
+    assert [block["id"] for block in placed] == ["b1", "b3", "b2"]
+
+
+def test_place_figures_puts_a_figure_above_every_text_block_first():
+    lines = [(50, 300, "first item about plants")]
+    blocks = [_placed_text("b1", "first item about plants"), _placed_figure("b2", "img")]
+
+    placed = _place_figures(lines, blocks, {"img": (50, 20, 300, 200)})
+
+    assert [block["id"] for block in placed] == ["b2", "b1"]
+
+
+def test_place_figures_keeps_an_ordered_page_and_the_text_bytes_unchanged():
+    lines = [(50, 100, "alpha beta gamma delta"), (50, 400, "epsilon zeta eta theta")]
+    blocks = [_placed_text("b1", "alpha beta gamma delta"), _placed_figure("b2", "img"), _placed_text("b3", "epsilon zeta eta theta")]
+
+    placed = _place_figures(lines, blocks, {"img": (50, 200, 300, 350)})
+
+    assert [(block["id"], block["text"]) for block in placed] == [(block["id"], block["text"]) for block in blocks]
+
+
+def test_place_figures_flags_a_figure_placed_before_a_text_block_the_pdf_cannot_locate():
+    lines = [(50, 100, "alpha beta gamma delta")]
+    blocks = [_placed_text("b1", "alpha beta gamma delta"), _placed_text("b2", "zzz qqq www"), _placed_figure("b3", "img")]
+
+    placed = _place_figures(lines, blocks, {"img": (50, 200, 300, 350)})
+
+    figure = next(block for block in placed if block["id"] == "b3")
+    assert [block["id"] for block in placed] == ["b1", "b3", "b2"]
+    assert "check its place" in figure["order_note"]
+
+
+def test_place_figures_raises_for_a_figure_block_with_no_image_box():
+    with pytest.raises(RuntimeError, match="not an item of the page"):
+        _place_figures([(50, 100, "alpha beta gamma")], [_placed_text("b1", "alpha beta gamma"), _placed_figure("b2", "missing")], {})

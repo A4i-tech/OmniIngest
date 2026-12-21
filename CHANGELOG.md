@@ -6,6 +6,9 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ### Added
 
+- `place_table_figures` puts a figure that sits in a ruled table of the source PDF into that table's cell. `place_figures` puts every other figure after the text block that precedes it on the source page.
+- `extract` has `on_error`, a jq expression that gives the output when the model fails on a document.
+- `build_page` takes the printed label of each list item from a `list_labels` list on the page, and a list label can be lettered, Roman or Devanagari.
 - `keep_source` on `ocr` keeps each item's content before OCR in the new `KnowledgeItem.source`. JSON output leaves it out.
 - `attach` on `extract` chooses whether the model receives the `content` of each input item or its `source`.
 
@@ -15,6 +18,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ### Removed
 
+- Box grouping (`box_of`) and moving a figure with `after_of` in `build_page`. `place_figures` places figures from the page geometry.
 - The `page_image` step, released in 2.0.2. Set `keep_source: true` on `ocr` instead, and use `attach: source` where the model needs the page.
 
 ## [2.0.2] - 2026-12-18

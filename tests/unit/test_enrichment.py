@@ -6,7 +6,8 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 from pydantic_ai import Agent, BinaryContent, capture_run_messages
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 
 from omni_ingest.agent.enrichment import ExtractAgent, PromptAgent, TransformAgent
@@ -478,3 +479,48 @@ async def test_transform_agent_skips_when_items_update_is_empty():
     result = await agent.run(ctx)
 
     assert result.status == StepStatus.SKIPPED
+
+
+def failing_agent(monkeypatch, agent: ExtractAgent, exc: Exception) -> None:
+    def fail(*_args, **_kwargs):
+        raise exc
+
+    model = FunctionModel(fail, profile={"supports_json_schema_output": True})
+    monkeypatch.setattr(agent, "_agent", lambda _ctx, **kwargs: Agent(model, **kwargs))
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_on_error_writes_fallback_and_records_the_failure(monkeypatch):
+    agent = ExtractAgent(foreach=".items[]", input=".text", path=".metadata.kind", prompt="p", schema={"type": "string"}, on_error='{kind: "picture", why: .error.status}')
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"), metadata={"page": 3})]
+    failing_agent(monkeypatch, agent, ModelHTTPError(400, "gpt", {"code": "content_policy_violation"}))
+
+    result = await agent.run(ctx)
+
+    assert result.status == StepStatus.SUCCESS
+    assert ctx.items[0].metadata["kind"] == {"kind": "picture", "why": 400}
+    assert ctx.metadata["step_errors"][0]["page"] == 3
+    assert ctx.metadata["step_errors"][0]["status"] == 400
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_without_on_error_still_raises(monkeypatch):
+    agent = ExtractAgent(foreach=".items[]", input=".text", path=".metadata.kind", prompt="p", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"))]
+    failing_agent(monkeypatch, agent, ModelHTTPError(400, "gpt", {}))
+
+    with pytest.raises(ModelHTTPError):
+        await agent.run(ctx)
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_on_error_does_not_hide_auth_failures(monkeypatch):
+    agent = ExtractAgent(foreach=".items[]", input=".text", path=".metadata.kind", prompt="p", schema={"type": "string"}, on_error="null")
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"))]
+    failing_agent(monkeypatch, agent, ModelHTTPError(401, "gpt", {}))
+
+    with pytest.raises(ModelHTTPError):
+        await agent.run(ctx)
