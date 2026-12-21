@@ -13,10 +13,11 @@ from azure.ai.translation.text.aio import TextTranslationClient
 from azure.ai.translation.text.models import TranslateInputItem, TranslationTarget
 from azure.core.credentials import AzureKeyCredential
 from openai import AsyncOpenAI
-from pydantic import create_model
+from pydantic import SecretStr, create_model
 from sarvamai import AsyncSarvamAI, TranslateModel
 
-from ..core.config import KnownTranslationModelName, settings
+from ..core.config import settings
+from ..core.credentials import reject_unsupported
 
 if TYPE_CHECKING:
     from ..core.protocol import Translator
@@ -119,8 +120,8 @@ class AzureTranslator:
 class OpenAITranslator:
     """Translates via chat completion against any OpenAI-compatible endpoint."""
 
-    def __init__(self, model: str, base_url: str | None):
-        self.client = AsyncOpenAI(base_url=base_url)
+    def __init__(self, model: str, base_url: str | None, api_key: str | None = None):
+        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
         self.model = model
 
     async def __aenter__(self) -> OpenAITranslator:
@@ -174,8 +175,8 @@ class SarvamTranslator:
     MODEL: TranslateModel = "sarvam-translate:v1"
     MAX_BATCH_SIZE = 2_000
 
-    def __init__(self):
-        self.client = AsyncSarvamAI()
+    def __init__(self, api_key: str | None = None):
+        self.client = AsyncSarvamAI(api_subscription_key=api_key)
 
     async def __aenter__(self) -> SarvamTranslator:
         return self
@@ -202,13 +203,17 @@ class SarvamTranslator:
         return cast(str, response.translated_text)
 
 
-def create_translator(model: KnownTranslationModelName = settings.default_translation_model) -> Translator:
+def create_translator(model: str = settings.default_translation_model, *, model_name: str | None = None, api_key: SecretStr | None = None, base_url: str | None = None) -> Translator:
+    key = api_key.get_secret_value() if api_key else None
     if model == "azure":
-        if not settings.azure_translation_key or not settings.azure_translation_region:
-            raise ValueError("AZURE_TRANSLATION_KEY/AZURE_TRANSLATION_REGION are not configured. Set both environment variables to use the azure translation model.")
-        return AzureTranslator(settings.azure_translation_key.get_secret_value(), settings.azure_translation_region)
+        reject_unsupported("azure translation", model=model_name, base_url=base_url)
+        key = key or (settings.azure_translation_key.get_secret_value() if settings.azure_translation_key else None)
+        if not key or not settings.azure_translation_region:
+            raise ValueError("Azure translation key or region is missing. Set AZURE_TRANSLATION_KEY and AZURE_TRANSLATION_REGION, or return a key from the credential resolver.")
+        return AzureTranslator(key, settings.azure_translation_region)
     if model == "openai":
-        return OpenAITranslator(settings.openai_translation_model, str(settings.openai_translation_base_url) if settings.openai_translation_base_url else None)
+        return OpenAITranslator(model_name or settings.openai_translation_model, base_url or (str(settings.openai_translation_base_url) if settings.openai_translation_base_url else None), key)
     if model == "sarvam":
-        return SarvamTranslator()
+        reject_unsupported("sarvam translation", model=model_name, base_url=base_url)
+        return SarvamTranslator(key)
     raise ValueError(f"Translation model is unsupported or not configured: {model}")

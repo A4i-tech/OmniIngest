@@ -7,7 +7,7 @@ from omni_ingest.core.model import StepResult, StepStatus
 class FakeRunner:
     async def flatten(self, ctx):
         for i in range(3):
-            yield type("Ctx", (), {"run_id": i})()
+            yield type("Ctx", (), {"run_id": i, "secrets": set()})()
 
     async def run(self, ctx):
         if ctx.run_id == 1:

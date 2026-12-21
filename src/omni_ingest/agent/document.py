@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 from ..core.config import settings
 from ..core.content import image_marker
+from ..core.credentials import resolve
 from ..core.model import ByteContent, JqExpression, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import Figure, OcrBuilderParams, OcrOutputFormat
 from ..pdf import PDFIUM, Pdf, area, intersect, rasterize, visible_regions
@@ -159,6 +160,8 @@ class OcrAgent(BaseModel, Step):
     src_lang: str | None = Field(default=None, description="Source language hint for OCR engines that support it")
     dst_lang: str | None = Field(default=None, description="Destination language hint for OCR engines that support it")
     concurrency: PositiveInt = Field(default=4, description="Maximum number of items OCR'd concurrently")
+    model: str | None = Field(default=None, description="Model for engines that take one. Falls back to Settings")
+    task: str | None = Field(default=None, description="Task name sent to the credential resolver. Defaults to the step name")
     extract_images: bool = Field(default=False, description="Return detected figures as image items (Mistral engines only)")
     image_min_size: PositiveInt | None = Field(default=None, description="Smallest figure edge in pixels to extract")
     extract_header_footer: bool = Field(default=False, description="Keep page headers and footers out of the text and store them in item metadata")
@@ -178,8 +181,9 @@ class OcrAgent(BaseModel, Step):
             items.extend(item_by_id[item_id] for item_id in item_ids)
 
         ctx.progress(0, len(items), "extracting text")
-        ocr = ctx.ocr_factory(self.engine, OcrBuilderParams(
-            ctx=ctx, format=self.format, concurrency=self.concurrency, src_lang=self.src_lang, dst_lang=self.dst_lang,
+        choice = resolve(ctx, self.task, model=self.model, engine=self.engine)
+        ocr = ctx.ocr_factory(choice.engine, OcrBuilderParams(
+            ctx=ctx, format=self.format, model=choice.model, api_key=choice.api_key, base_url=choice.base_url, concurrency=self.concurrency, src_lang=self.src_lang, dst_lang=self.dst_lang,
             extract_images=self.extract_images, image_min_size=self.image_min_size,
             extract_header_footer=self.extract_header_footer, deduplicate=self.deduplicate,
         ))

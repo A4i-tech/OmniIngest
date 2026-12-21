@@ -22,6 +22,7 @@ from sqlmodel import Field as SQLField
 from sqlmodel import SQLModel
 
 from .config import settings
+from .credentials import chat_model, resolve
 
 if TYPE_CHECKING:
     from .pipeline import IngestionContext
@@ -203,6 +204,8 @@ class StepResult(BaseModel):
 
 
 class Step(ABC):
+    model_config = ConfigDict(extra="forbid")
+
     @abstractmethod
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         """Executes the specific logic for this ingestion step."""
@@ -211,6 +214,7 @@ class Step(ABC):
 
 class AgentMixin:
     model: KnownModelName | str | None = Field(default=None, description="Model to use for this step")
+    task: str | None = Field(default=None, description="Task name sent to the credential resolver. Defaults to the step name")
     toolsets: list[str] = Field(default_factory=list, description="Toolsets to enable for the agent")
     retries: int | None = Field(default=None, description="Per-category retry budgets for tools and output validation")
 
@@ -227,7 +231,7 @@ class AgentMixin:
         missing = [ts for ts in self.toolsets if ts not in tool_vendors]
         if missing:
             raise ValueError(f"Toolsets not configured in context: {missing}")
-        model = self.model or settings.default_chat_completion_model
+        model = chat_model(resolve(ctx, self.task, model=self.model), settings.default_chat_completion_model)
         toolsets = [tool_vendors[k] for k in self.toolsets]
         return Agent(model=model, toolsets=toolsets, retries=self.retries, deps_type=deps_type, output_type=output_type, capabilities=capabilities)
 

@@ -8,6 +8,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, TypeAlias, TypeVar
 from uuid import UUID, uuid4
 
+from pydantic import SecretStr
+
 from .model import ByteContent, ResolvedResource
 
 if TYPE_CHECKING:
@@ -53,6 +55,9 @@ class OcrBuilderParams:
     image_min_size: int | None = None
     extract_header_footer: bool = False
     deduplicate: bool = False
+    model: str | None = None
+    api_key: SecretStr | None = None
+    base_url: str | None = None
 
 
 T = TypeVar("T", bound=ByteContent)

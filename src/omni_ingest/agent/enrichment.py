@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
 from ..core.config import KnownSpeechModelName, KnownTranslationModelName, settings
+from ..core.credentials import resolve
 from ..core.model import AgentMixin, ByteContent, JqExpression, KnowledgeItem, Step, StepResult, StepStatus
 from ..core.speech import SpeechFormat, TTSBuilderParams
 from ..core.tracing import trace_scope
@@ -259,10 +260,12 @@ class TranslateAgent(BaseModel, Step):
     path: JqExpression = Field(..., description="jq path where translated data is written")
     skip_fields: list[str] = Field(default_factory=list, description="Field path patterns excluded from translation")
     model: KnownTranslationModelName = Field(default=settings.default_translation_model, description="Translation model")
+    task: str | None = Field(default=None, description="Task name sent to the credential resolver. Defaults to the step name")
 
     async def run(self, ctx: IngestionContext) -> StepResult:
         doc = await _doc(ctx, text=True)
-        async with create_translator(self.model) as translator:
+        choice = resolve(ctx, self.task, engine=self.model)
+        async with create_translator(choice.engine, model_name=choice.model, api_key=choice.api_key, base_url=choice.base_url) as translator:
             output = await translator.translate(self.src, self.dst, jq.compile(self.input).input_value(doc).first(), self.skip_fields)
         ctx.metadata = _assign(doc, self.path, output)["metadata"]
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"path": self.path})

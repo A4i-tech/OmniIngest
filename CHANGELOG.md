@@ -2,6 +2,19 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `IngestionContext.resolver`: a `CredentialResolver` that the calling app passes in for each run. It returns a `ModelChoice` (model, engine, `SecretStr` API key, base URL) for a task. Steps ask it first, then use their YAML value, then `Settings`. It covers LLM steps, `ocr`, `drop_text_figures`, `translate` and `embedding`. The task name defaults to the step name. Set `task` in the step config to use another name.
+- `OcrBuilderParams` has `model`, `api_key` and `base_url`. Custom OCR factories receive the resolved values there. The `ocr` step has a `model` option.
+- Clients are built from the resolved key. OmniIngest never writes keys to `os.environ`, so concurrent runs with different keys stay separate. Step error text and logs show `***` in place of a key.
+
+### Changed
+
+- Step config now rejects unknown keys when the pipeline builds. A misspelled key used to be ignored. Migration: run `create_pipeline_from_config` on every pipeline YAML and remove or fix each key it reports. Custom steps that are pydantic models also reject unknown fields now.
+- `create_translator` keeps `model` (the engine) as its first argument. It has new keyword-only arguments `model_name`, `api_key` and `base_url`. The azure and sarvam engines raise an error for `model_name` or `base_url`.
+
 ## [2.0.2] - 2026-12-18
 
 ### Added

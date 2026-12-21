@@ -64,11 +64,7 @@ async def test_llm_ocr_never_exceeds_concurrency_and_uses_it(limit):
             await calls.hold()
             return SimpleNamespace(output="text")
 
-    class FakeMixin:
-        def _agent(self, ctx):
-            return FakeAgent()
-
-    with patch.object(ocr_port, "_DefaultAgentMixin", FakeMixin):
+    with patch.object(ocr_port, "Agent", lambda **_: FakeAgent()):
         ocr = ocr_port.llm_ocr_builder(OcrBuilderParams(ctx=_ctx(), format=OcrOutputFormat.MARKDOWN, concurrency=limit))
         results = [pair async for pair in ocr(_bytes(ITEMS))]
 
@@ -116,7 +112,7 @@ async def test_sarvam_ocr_never_exceeds_concurrency_and_uses_it(limit):
         await real_sleep(0.02)
 
     with (
-        patch.object(ocr_port, "SarvamAI", lambda: SimpleNamespace(doc_ai=FakeDocAi())),
+        patch.object(ocr_port, "SarvamAI", lambda **_: SimpleNamespace(doc_ai=FakeDocAi())),
         patch.object(ocr_port, "read_resources", fake_read_resources),
         patch.object(ocr_port.asyncio, "sleep", short_sleep),
     ):

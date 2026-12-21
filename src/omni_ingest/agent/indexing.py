@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai.embeddings import Embedder, KnownEmbeddingModelName
 
 from ..core.config import settings
+from ..core.credentials import embedding_model, resolve
 from ..core.model import JqExpression, Step, StepResult, StepStatus
 from .enrichment import _assign, _doc
 
@@ -25,6 +26,7 @@ class EmbeddingAgent(BaseModel, Step):
     """
 
     model: KnownEmbeddingModelName | str = Field(default=settings.default_embedding_model, description="Model to use for embedding")
+    task: str | None = Field(default=None, description="Task name sent to the credential resolver. Defaults to the step name")
     foreach: JqExpression = Field(default=".items[]", description="jq expression selecting items to embed")
     input: JqExpression = Field(default=".text", description="jq expression selecting embedding input")
     path: JqExpression = Field(default=".metadata.embedding", description="jq path where embedding output is written")
@@ -41,7 +43,7 @@ class EmbeddingAgent(BaseModel, Step):
         values = [jq.compile(self.input).input_value(item).first() for item in selected]
         if any(not isinstance(value, str) for value in values):
             raise ValueError("Embedding input must resolve to text")
-        res = await Embedder(self.model).embed_documents(values)
+        res = await Embedder(embedding_model(resolve(ctx, self.task, model=self.model), self.model)).embed_documents(values)
         for item_doc, embedding in zip(selected, res.embeddings, strict=True):
             item = item_by_id[item_doc["id"]]
             item.metadata = _assign({"metadata": item.metadata}, self.path, embedding)["metadata"]

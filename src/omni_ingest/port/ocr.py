@@ -21,7 +21,6 @@ from mistralai.azure.client import utils as azure_utils
 from mistralai.client import Mistral
 from mistralai.client import models as mistral_models
 from mistralai.client import utils as mistral_utils
-from pydantic import BaseModel
 from pydantic_ai import Agent, BinaryContent
 from sarvamai import SarvamAI
 
@@ -29,14 +28,11 @@ from omni_ingest.parser import read_resources
 
 from ..core.config import settings
 from ..core.content import image_marker
-from ..core.model import AgentMixin, ByteContent
+from ..core.credentials import ModelChoice, chat_model, reject_unsupported
+from ..core.model import ByteContent
 from ..core.ocr import Figure, Ocr, OcrBuilderParams, OcrFactory, OcrOutputFormat, simple
 
 logger = logging.getLogger(__name__)
-
-
-class _DefaultAgentMixin(BaseModel, AgentMixin):
-    """Combines with `BaseModel` so `AgentMixin`'s fields resolve to real defaults."""
 
 
 BASE_LLM_PROMPT = Template("The user will provide a documnt. Transcribe the document into $format format, preserving headings, lists, and tables. Return only the $format. Do not wrap the response in a code fence.")
@@ -60,7 +56,7 @@ def llm_ocr_builder(params: OcrBuilderParams) -> Ocr:
             result = await agent.run(instructions=instructions, user_prompt=(BinaryContent(data=await item.read(params.ctx), media_type=content_type),))
             return item, ByteContent.from_bytes(result.output.encode("utf-8"), params.format.mime_type)
 
-    agent = _DefaultAgentMixin()._agent(params.ctx)
+    agent = Agent(model=chat_model(ModelChoice(model=params.model, api_key=params.api_key, base_url=params.base_url), settings.default_chat_completion_model))
     async def ocr(items: AsyncIterator[ByteContent]):
         async with agent:
             sem = asyncio.Semaphore(params.concurrency)
@@ -71,6 +67,7 @@ def llm_ocr_builder(params: OcrBuilderParams) -> Ocr:
 
 def sarvam_ocr_builder(params: OcrBuilderParams) -> Ocr:
     _reject_image_options(params, "sarvam")
+    reject_unsupported("sarvam", model=params.model, base_url=params.base_url)
     if params.format == OcrOutputFormat.HTML:
         output_format = "html"
     elif params.format == OcrOutputFormat.JSON:
@@ -105,7 +102,7 @@ def sarvam_ocr_builder(params: OcrBuilderParams) -> Ocr:
             with zipfile.ZipFile(io.BytesIO(await resources[0].content.read(params.ctx))) as output:
                 return item, ByteContent.from_bytes(output.read(f"upload/upload.{output_format}"), params.format.mime_type)
 
-    client = SarvamAI()
+    client = SarvamAI(api_subscription_key=_key(params))
     async def ocr(items: AsyncIterator[ByteContent]):
         sem = asyncio.Semaphore(params.concurrency)
         for task in asyncio.as_completed([one(client, item, sem) async for item in items]):
@@ -145,6 +142,7 @@ async def _figures(client: DocumentIntelligenceClient, result, result_id: str | 
 
 def azure_di_ocr_builder(params: OcrBuilderParams) -> Ocr:
     _reject_image_options(params, "azure_di")
+    reject_unsupported("azure_di", model=params.model)
     if params.format == OcrOutputFormat.MARKDOWN:
         output_content_format = DocumentContentFormat.MARKDOWN
     elif params.format == OcrOutputFormat.TEXT:
@@ -154,8 +152,10 @@ def azure_di_ocr_builder(params: OcrBuilderParams) -> Ocr:
 
     if params.dst_lang is not None:
         raise ValueError("Document Intelligence does not support a destination language option")
-    if settings.documentintelligence_endpoint is None or settings.documentintelligence_api_key is None:
-        raise ValueError("DOCUMENTINTELLIGENCE_ENDPOINT/DOCUMENTINTELLIGENCE_API_KEY are not configured")
+    endpoint = params.base_url or (str(settings.documentintelligence_endpoint) if settings.documentintelligence_endpoint else None)
+    key = _key(params) or (settings.documentintelligence_api_key.get_secret_value() if settings.documentintelligence_api_key else None)
+    if endpoint is None or key is None:
+        raise ValueError("Azure Document Intelligence endpoint or key is missing. Set DOCUMENTINTELLIGENCE_ENDPOINT and DOCUMENTINTELLIGENCE_API_KEY, or return them from the credential resolver.")
 
     async def one(client: DocumentIntelligenceClient, item: ByteContent, sem: asyncio.Semaphore):
         async with sem:
@@ -174,15 +174,17 @@ def azure_di_ocr_builder(params: OcrBuilderParams) -> Ocr:
             changed.metadata["figures_failed"] = failed
         return item, changed
 
-    endpoint = str(settings.documentintelligence_endpoint)
-    credential = AzureKeyCredential(settings.documentintelligence_api_key.get_secret_value())
-    client = DocumentIntelligenceClient(endpoint=endpoint, credential=credential)
+    client = DocumentIntelligenceClient(endpoint=endpoint, credential=AzureKeyCredential(key))
     async def ocr(items: AsyncIterator[ByteContent]):
         async with client:
             sem = asyncio.Semaphore(params.concurrency)
             for task in asyncio.as_completed([one(client, item, sem) async for item in items]):
                 yield await task
     return ocr
+
+
+def _key(params: OcrBuilderParams) -> str | None:
+    return params.api_key.get_secret_value() if params.api_key else None
 
 
 def _reject_image_options(params: OcrBuilderParams, engine: str) -> None:
@@ -241,7 +243,7 @@ def _mistral_builder(params: OcrBuilderParams, *, models, utils, make_client) ->
             content_type = await item.content_type(params.ctx)
             uri = f"data:{content_type};base64,{base64.b64encode(await item.read(params.ctx)).decode()}"
             document = models.ImageURLChunk(image_url=uri) if content_type.startswith("image/") else models.DocumentURLChunk(document_url=uri)
-            result = await client.ocr.process_async(model=settings.mistral_ocr_model, document=document, **options)
+            result = await client.ocr.process_async(model=params.model or settings.mistral_ocr_model, document=document, **options)
         if not result.pages:
             raise RuntimeError("Mistral Document AI returned no pages, cannot silently produce empty OCR output")
         texts: list[str] = []
@@ -274,18 +276,19 @@ def _mistral_builder(params: OcrBuilderParams, *, models, utils, make_client) ->
 
 
 def mistral_ocr_builder(params: OcrBuilderParams) -> Ocr:
-    if settings.mistral_ocr_api_key is None:
-        raise ValueError("MISTRAL_OCR_API_KEY is not configured")
-    key = settings.mistral_ocr_api_key.get_secret_value()
+    reject_unsupported("mistral", base_url=params.base_url)
+    key = _key(params) or (settings.mistral_ocr_api_key.get_secret_value() if settings.mistral_ocr_api_key else None)
+    if key is None:
+        raise ValueError("Mistral API key is missing. Set MISTRAL_OCR_API_KEY, or return a key from the credential resolver.")
     return _mistral_builder(params, models=mistral_models, utils=mistral_utils,
                             make_client=lambda retry: Mistral(api_key=key, retry_config=retry))
 
 
 def azure_mistral_ocr_builder(params: OcrBuilderParams) -> Ocr:
-    if settings.mistral_ocr_api_key is None or settings.mistral_ocr_endpoint is None:
-        raise ValueError("MISTRAL_OCR_API_KEY/MISTRAL_OCR_ENDPOINT are not configured")
-    key = settings.mistral_ocr_api_key.get_secret_value()
-    endpoint = str(settings.mistral_ocr_endpoint)
+    key = _key(params) or (settings.mistral_ocr_api_key.get_secret_value() if settings.mistral_ocr_api_key else None)
+    endpoint = params.base_url or (str(settings.mistral_ocr_endpoint) if settings.mistral_ocr_endpoint else None)
+    if key is None or endpoint is None:
+        raise ValueError("Mistral key or endpoint is missing. Set MISTRAL_OCR_API_KEY and MISTRAL_OCR_ENDPOINT, or return them from the credential resolver.")
     return _mistral_builder(params, models=azure_models, utils=azure_utils,
                             make_client=lambda retry: MistralAzure(api_key=key, server_url=endpoint, retry_config=retry))
 
