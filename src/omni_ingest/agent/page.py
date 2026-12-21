@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
 from ..core.content import page_items, page_text
-from ..core.model import KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
+from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 
 HEADING = re.compile(r"(#{1,6})\s+(.+)")
 MARKER = re.compile(r'<image id="([^"]+)"\s*/>')
@@ -20,13 +20,10 @@ LIST_ITEM = re.compile(r"([-*+•]|\d+[.)])\s+(\S.*)")
 SEPARATOR_CELL = re.compile(r":?-+:?")
 
 
-def page_copies(ctx: IngestionContext[ResolvedResource], *, required: bool = True) -> dict[str, KnowledgeItem]:
-    copies = {item.metadata["page_item_id"]: item for item in ctx.items if item.metadata.get("kind") == "page_image"}
-    if required:
-        for page in page_items(ctx):
-            if str(page.id) not in copies:
-                raise RuntimeError(f"Page {page.metadata['page']} ({page.id}) has no page copy. Run page_image first.")
-    return copies
+def page_source(page: KnowledgeItem) -> ByteContent:
+    if page.source is None:
+        raise RuntimeError(f"Page {page.metadata['page']} ({page.id}) has no source. Run ocr with keep_source first.")
+    return page.source
 
 
 def box_text(block: dict[str, Any]) -> str:
@@ -88,26 +85,6 @@ class BlockDecision(BaseModel):
     @classmethod
     def _none_colour_use(cls, value: Any) -> Any:
         return "none" if value is None else value
-
-
-class PageImageAgent(BaseModel, Step):
-    async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
-        pages = page_items(ctx)
-        copied = set(page_copies(ctx, required=False))
-        ctx.progress(0, len(pages), "copying pages")
-        page_images = [
-            KnowledgeItem(
-                content=page.content,
-                tenant_id=page.tenant_id,
-                source_uri=page.source_uri,
-                metadata={"kind": "page_image", "page": page.metadata["page"], "page_item_id": str(page.id)},
-            )
-            for page in pages
-            if str(page.id) not in copied
-        ]
-        ctx.items = [*ctx.items, *page_images]
-        ctx.progress(len(pages), len(pages), "copied pages")
-        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"copied": len(page_images)})
 
 
 class ParsePageAgent(BaseModel, Step):

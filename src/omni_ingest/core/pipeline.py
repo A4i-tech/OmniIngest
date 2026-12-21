@@ -119,7 +119,6 @@ _STEP_FACTORY: StepFactory = {
     "page_stitching": agent.chunking.PageStitchingAgent,
     "timed_chunking": agent.chunking.TimedChunkingAgent,
 
-    "page_image": agent.page.PageImageAgent,
     "parse_page": agent.page.ParsePageAgent,
     "build_page": agent.page.BuildPageAgent,
 

@@ -11,8 +11,8 @@ from PIL import Image
 from omni_ingest.agent import figure as figure_module
 from omni_ingest.agent.document import OcrAgent
 from omni_ingest.agent.figure import DecodeCodesAgent, DropTextFiguresAgent, RecoverFiguresAgent
-from omni_ingest.agent.page import BuildPageAgent, PageImageAgent, ParsePageAgent, RemediationBlock
-from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource, StepStatus
+from omni_ingest.agent.page import BuildPageAgent, ParsePageAgent, RemediationBlock
+from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
 from omni_ingest.core.ocr import OcrOutputFormat
 from omni_ingest.core.pipeline import IngestionContext, PipelineRunner, create_pipeline_from_config, get_step_class
 from omni_ingest.pdf import PDFIUM
@@ -21,27 +21,6 @@ from omni_ingest.pdf import PDFIUM
 def create_ctx(items):
     return IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=items)
 
-
-
-async def test_page_image_adds_one_item_per_page_linked_to_its_page_item():
-    pages = [
-        KnowledgeItem(
-            id=uuid.UUID(int=page),
-            content=ByteContent.from_bytes(b"pdf%d" % page, content_type="application/pdf"),
-            metadata={"page": page},
-        )
-        for page in (1, 2, 3)
-    ]
-    ctx = create_ctx(list(pages))
-
-    result = await PageImageAgent().run(ctx)
-
-    assert result.status == StepStatus.SUCCESS
-    assert len(ctx.items) == 6
-    page_images = ctx.items[3:]
-    assert [item.metadata["kind"] for item in page_images] == ["page_image"] * 3
-    assert [(item.metadata["page"], item.metadata["page_item_id"]) for item in page_images] == [(page.metadata["page"], str(page.id)) for page in pages]
-    assert [await item.content.read(ctx) for item in page_images] == [b"pdf1", b"pdf2", b"pdf3"]
 
 
 async def _parse_page_blocks(markdown):
@@ -525,10 +504,8 @@ def _pdf_with_images(boxes, width=600, height=800):
 
 async def _recover_figures(boxes, ocr_figure_boxes=(), with_copy=True, ocr_extra=None, encoding="utf-8", text="Body text"):
     page = KnowledgeItem(content=ByteContent.from_bytes(text.encode(encoding), content_type="text/markdown", content_encoding=encoding), metadata={"page": 1})
-    copy = KnowledgeItem(
-        content=ByteContent.from_bytes(_pdf_with_images(boxes), content_type="application/pdf"),
-        metadata={"kind": "page_image", "page": 1, "page_item_id": str(page.id)},
-    )
+    if with_copy:
+        page.source = ByteContent.from_bytes(_pdf_with_images(boxes), content_type="application/pdf")
     ocr_figures = [
         KnowledgeItem(
             id=uuid.uuid4(),
@@ -537,7 +514,7 @@ async def _recover_figures(boxes, ocr_figure_boxes=(), with_copy=True, ocr_extra
         )
         for box in ocr_figure_boxes
     ]
-    ctx = create_ctx([page, *([copy] if with_copy else []), *ocr_figures])
+    ctx = create_ctx([page, *ocr_figures])
     await RecoverFiguresAgent().run(ctx)
     recovered = [item for item in ctx.items if item.metadata.get("source") == "pdf"]
     return page, ctx, recovered
@@ -613,11 +590,9 @@ async def _drop_text_figures(page_text, figures, crop_text, images=None, marker=
         content = ByteContent.from_bytes(data, content_type="image/png")
         items.append(KnowledgeItem(id=uuid.uuid4(), content=content, metadata=metadata))
     page.content = ByteContent.from_bytes((page_text + "".join("\n\n" + marker.format(item.id) for item in items[1:])).encode(encoding), content_type="text/markdown", content_encoding=encoding)
-    copy = KnowledgeItem(
-        content=ByteContent.from_bytes(_pdf_with_images([], width=600, height=800), content_type="application/pdf"),
-        metadata={"kind": "page_image", "page": 1, "page_item_id": str(page.id)},
-    )
-    ctx = create_ctx([*items, *([copy] if with_copy else [])])
+    if with_copy:
+        page.source = ByteContent.from_bytes(_pdf_with_images([], width=600, height=800), content_type="application/pdf")
+    ctx = create_ctx(items)
 
     def factory(engine, params):
         if record is not None:
@@ -890,19 +865,6 @@ async def test_build_page_does_not_flag_a_figure_for_colour():
     assert block["review_needed"] is False
 
 
-async def test_page_image_copies_only_page_items_and_only_once():
-    page = KnowledgeItem(content=ByteContent.from_bytes(b"pdf", content_type="application/pdf"), metadata={"page": 1})
-    figure = KnowledgeItem(content=ByteContent.from_bytes(b"png", content_type="image/png"), metadata={"kind": "image", "page": 1})
-    ctx = create_ctx([page, figure])
-
-    await PageImageAgent().run(ctx)
-    await PageImageAgent().run(ctx)
-
-    copies = [item for item in ctx.items if item.metadata.get("kind") == "page_image"]
-    assert [copy.metadata["page_item_id"] for copy in copies] == [str(page.id)]
-    assert len(ctx.items) == 3
-
-
 async def test_build_page_keeps_a_box_whose_title_also_labels_a_figure():
     metadata = await _build_page(
         'Fig. 1\n\nBody one.\n\nBody two.\n\n<image id="a"/>',
@@ -963,8 +925,8 @@ async def test_drop_text_figures_names_a_figure_that_has_no_position():
         await _drop_text_figures("Body text", [("di", None, "ocr", "picture")], {})
 
 
-async def test_recover_figures_raises_when_a_page_has_no_page_copy():
-    with pytest.raises(RuntimeError, match="no page copy"):
+async def test_recover_figures_raises_when_a_page_has_no_source():
+    with pytest.raises(RuntimeError, match="no source"):
         await _recover_figures([(50, 50, 250, 250)], with_copy=False)
 
 
@@ -1106,7 +1068,6 @@ async def test_page_steps_report_progress_and_counts(progress_calls):
     page = KnowledgeItem(content=ByteContent.from_bytes(b"# Title\n\nBody.", content_type="text/markdown"), metadata={"page": 1})
     ctx = create_ctx([page])
 
-    copied = await PageImageAgent().run(ctx)
     parsed = await ParsePageAgent().run(ctx)
     page.metadata["decisions"] = [
         {"id": "b1", "action": "keep", "reason": "", "label_of": "", "box_of": "", "after_of": "", "colour_use": "none", "colour_hint": ""},
@@ -1114,8 +1075,8 @@ async def test_page_steps_report_progress_and_counts(progress_calls):
     ]
     built = await BuildPageAgent().run(ctx)
 
-    assert (copied.metadata, parsed.metadata, built.metadata) == ({"copied": 1}, {"pages": 1, "blocks": 2}, {"kept": 1, "removed": 1})
-    assert progress_calls.count((1, 1)) == 3
+    assert (parsed.metadata, built.metadata) == ({"pages": 1, "blocks": 2}, {"kept": 1, "removed": 1})
+    assert progress_calls.count((1, 1)) == 2
 
 
 async def test_figure_steps_report_progress_and_counts(progress_calls):
@@ -1167,18 +1128,17 @@ async def test_recover_figures_skips_an_image_that_an_ocr_figure_covers_by_more_
     assert len(found) == recovered
 
 
-async def test_the_page_steps_leave_figure_and_page_copy_items_alone():
+async def test_the_page_steps_leave_figure_items_alone():
     page = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": 1, "recovered_figures": []})
     figure = KnowledgeItem(content=ByteContent.from_bytes(b"png", content_type="image/png"), metadata={"kind": "image", "page": 1})
-    copy = KnowledgeItem(content=ByteContent.from_bytes(b"pdf", content_type="application/pdf"), metadata={"kind": "page_image", "page": 1})
-    ctx = create_ctx([page, figure, copy])
+    ctx = create_ctx([page, figure])
 
     await ParsePageAgent().run(ctx)
     page.metadata["decisions"] = [{"id": "b1", "action": "keep", "reason": "", "label_of": "", "box_of": "", "after_of": "", "colour_use": "none", "colour_hint": ""}]
     await BuildPageAgent().run(ctx)
 
     assert "blocks" in page.metadata and "remediation" in page.metadata
-    assert not {"blocks", "remediation"} & (figure.metadata.keys() | copy.metadata.keys())
+    assert not {"blocks", "remediation"} & figure.metadata.keys()
 
 
 async def test_build_page_records_a_dropped_list_and_a_dropped_table_in_full():
@@ -1205,14 +1165,14 @@ async def test_build_page_ignores_a_box_whose_title_is_itself_in_another_box():
 
 
 async def test_the_page_and_figure_steps_build_from_a_pipeline_file(tmp_path):
-    names = ["page_image", "recover_figures", "drop_text_figures", "parse_page", "build_page", "decode_codes"]
+    names = ["recover_figures", "drop_text_figures", "parse_page", "build_page", "decode_codes"]
     config = tmp_path / "pages.yaml"
     config.write_text("pipeline_id: pages\nsteps:\n" + "".join(f"  - agent: {name}\n" + ("    config:\n      engine: azure_mistral\n" if name == "drop_text_figures" else "") for name in names))
 
     runner = create_pipeline_from_config(config)
 
     assert [type(step) for step in runner.steps] == [get_step_class(name) for name in names]
-    assert runner.steps[2].engine == "azure_mistral"
+    assert runner.steps[1].engine == "azure_mistral"
 
 
 async def test_a_qr_figure_goes_from_parse_page_and_build_page_to_a_link_paragraph():
@@ -1322,8 +1282,8 @@ async def test_drop_text_figures_stops_after_the_time_limit(monkeypatch):
         gate.set()
 
 
-async def test_drop_text_figures_names_a_page_without_a_page_copy():
-    with pytest.raises(RuntimeError, match="Page 1 .*has no page copy. Run page_image first."):
+async def test_drop_text_figures_names_a_page_without_a_source():
+    with pytest.raises(RuntimeError, match="Page 1 .*has no source. Run ocr with keep_source first."):
         await _drop_text_figures("Plants make food.", [("box", [0, 0, 100, 700], "pdf", "text_only")], {"box": "New words here"}, with_copy=False)
 
 
@@ -1370,14 +1330,12 @@ async def test_parse_page_names_a_text_item_with_no_page_number():
 async def test_parse_page_skips_image_items_without_a_page_number():
     page = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": 1})
     image = KnowledgeItem(content=ByteContent.from_bytes(b"png", content_type="image/png"), metadata={"kind": "image"})
-    copy = KnowledgeItem(content=ByteContent.from_bytes(b"pdf", content_type="application/pdf"), metadata={"kind": "page_image"})
-    ctx = create_ctx([page, image, copy])
+    ctx = create_ctx([page, image])
 
     await ParsePageAgent().run(ctx)
 
     assert "blocks" in page.metadata
     assert "blocks" not in image.metadata
-    assert "blocks" not in copy.metadata
 
 
 async def test_build_page_rejects_an_unknown_colour_use():
@@ -1557,21 +1515,21 @@ async def test_build_page_writes_nothing_when_a_later_page_fails():
 
 
 async def test_recover_figures_writes_nothing_when_a_later_page_fails():
-    def page_and_copy(number, pdf):
+    def page_with_source(number, pdf):
         page = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": number})
-        copy = KnowledgeItem(content=ByteContent.from_bytes(pdf, content_type="application/pdf"), metadata={"kind": "page_image", "page": number, "page_item_id": str(page.id)})
-        return page, copy
+        page.source = ByteContent.from_bytes(pdf, content_type="application/pdf")
+        return page
 
-    first, first_copy = page_and_copy(1, _pdf_with_images([(50, 50, 250, 250)]))
-    second, second_copy = page_and_copy(2, b"not a pdf")
-    ctx = create_ctx([first, second, first_copy, second_copy])
+    first = page_with_source(1, _pdf_with_images([(50, 50, 250, 250)]))
+    second = page_with_source(2, b"not a pdf")
+    ctx = create_ctx([first, second])
 
     with pytest.raises(ValueError):
         await RecoverFiguresAgent().run(ctx)
 
     assert await first.content.decode(ctx) == "Body."
     assert "recovered_figures" not in first.metadata
-    assert len(ctx.items) == 4
+    assert len(ctx.items) == 2
 
 
 async def test_drop_text_figures_writes_nothing_when_a_later_page_fails():
@@ -1641,11 +1599,7 @@ async def test_decode_codes_writes_nothing_when_a_later_qr_figure_has_no_page_bl
     assert first_figure in ctx.items
 
 
-async def test_page_image_then_ocr_with_the_documented_selection_reads_only_the_pages():
-    page = KnowledgeItem(content=ByteContent.from_bytes(b"%PDF page", content_type="application/pdf"), metadata={"page": 1})
-    ctx = create_ctx([page])
-    await PageImageAgent().run(ctx)
-
+def _fake_ocr(ctx):
     def factory(engine, params):
         async def ocr(contents):
             async for content in contents:
@@ -1655,8 +1609,24 @@ async def test_page_image_then_ocr_with_the_documented_selection_reads_only_the_
 
     ctx.ocr_factory = factory
 
-    await OcrAgent(engine="fake", foreach='.items[] | select(.metadata.kind != "page_image")').run(ctx)
 
-    (copy,) = [item for item in ctx.items if item.metadata.get("kind") == "page_image"]
+async def test_ocr_keeps_the_content_it_replaces_as_the_source_when_asked():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"%PDF page", content_type="application/pdf"), metadata={"page": 1})
+    ctx = create_ctx([page])
+    _fake_ocr(ctx)
+
+    await OcrAgent(engine="fake", keep_source=True).run(ctx)
+
     assert await page.content.decode(ctx) == "# Title"
-    assert await copy.content.read(ctx) == b"%PDF page"
+    assert await page.source.read(ctx) == b"%PDF page"
+    assert len(ctx.items) == 1
+
+
+async def test_ocr_keeps_no_source_by_default():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"%PDF page", content_type="application/pdf"), metadata={"page": 1})
+    ctx = create_ctx([page])
+    _fake_ocr(ctx)
+
+    await OcrAgent(engine="fake").run(ctx)
+
+    assert page.source is None

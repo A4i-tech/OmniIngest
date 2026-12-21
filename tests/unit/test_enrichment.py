@@ -229,6 +229,43 @@ async def test_extract_agent_binary_input_uses_selected_item(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_extract_agent_attach_source_sends_the_content_the_item_had_before_ocr(monkeypatch):
+    agent = ExtractAgent(
+        foreach=".items[]",
+        input="[.id]",
+        attach="source",
+        path=".metadata.decision",
+        prompt="Decide.",
+        schema={"type": "object", "properties": {"keep": {"type": "boolean"}}, "required": ["keep"]},
+    )
+    ctx = create_ctx()
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"# ocr text", content_type="text/markdown"), metadata={"page": 1})
+    page.source = ByteContent.from_bytes(b"\xffpage 1", content_type="application/pdf")
+    ctx.items = [page]
+    use_test_model(agent, {"keep": True}, monkeypatch)
+
+    with capture_run_messages() as messages:
+        await agent.run(ctx)
+
+    content = messages[0].parts[0].content
+    assert isinstance(content[1], BinaryContent)
+    assert content[1].data == b"\xffpage 1"
+    assert page.metadata["decision"] == {"keep": True}
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_attach_source_names_an_item_without_a_source(monkeypatch):
+    agent = ExtractAgent(foreach=".items[]", input="[.id]", attach="source", path=".metadata.decision", prompt="Decide.", schema={"type": "string"})
+    ctx = create_ctx()
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"# ocr text", content_type="text/markdown"), metadata={"page": 1})
+    ctx.items = [page]
+    use_test_model(agent, "x", monkeypatch)
+
+    with pytest.raises(ValueError, match=rf"{page.id} has no source"):
+        await agent.run(ctx)
+
+
+@pytest.mark.asyncio
 async def test_extract_agent_buffered_mode_registers_item_reader(monkeypatch):
     agent = ExtractAgent(
         foreach=".",
@@ -333,6 +370,20 @@ async def test_transform_agent_emits_items():
     assert result.status == StepStatus.SUCCESS
     assert len(ctx.items) == 1
     assert await ctx.items[0].content.decode(ctx) == "HELLO"
+
+
+@pytest.mark.asyncio
+async def test_transform_agent_keeps_the_source_of_an_item_it_rewrites():
+    agent = TransformAgent(value=".items |= map(. + {text: (.text | ascii_upcase)})", update=["items"])
+    ctx = create_ctx()
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"hello", content_type="text/plain"))
+    page.source = ByteContent.from_bytes(b"%PDF page", content_type="application/pdf")
+    ctx.items = [page]
+
+    await agent.run(ctx)
+
+    assert await ctx.items[0].content.decode(ctx) == "HELLO"
+    assert await ctx.items[0].source.read(ctx) == b"%PDF page"
 
 
 @pytest.mark.asyncio

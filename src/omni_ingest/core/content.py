@@ -31,7 +31,7 @@ def markdown_content(page: KnowledgeItem, text: str) -> ByteContent:
 def page_items(ctx: IngestionContext[ResolvedResource]) -> list[KnowledgeItem]:
     pages = []
     for item in ctx.items:
-        if item.metadata.get("kind") in ("image", "page_image"):
+        if item.metadata.get("kind") in ("image",):
             continue
         if "page" not in item.metadata:
             raise RuntimeError(f"Item {item.id} has no page number. Page steps need page items.")

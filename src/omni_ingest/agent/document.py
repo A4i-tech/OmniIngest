@@ -163,6 +163,7 @@ class OcrAgent(BaseModel, Step):
     image_min_size: PositiveInt | None = Field(default=None, description="Smallest figure edge in pixels to extract")
     extract_header_footer: bool = Field(default=False, description="Keep page headers and footers out of the text and store them in item metadata")
     deduplicate: bool = Field(default=False, description="Create one image item for figures with identical bytes. Needs extract_images")
+    keep_source: bool = Field(default=False, description="Keep each item's content before OCR on item.source, so later steps can show the model the page")
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         item_docs = [{"id": str(item.id), "metadata": item.metadata, "source_uri": item.source_uri} for item in ctx.items]
@@ -198,6 +199,8 @@ class OcrAgent(BaseModel, Step):
                 continue
 
             original = item_by_content_id[id(source)]
+            if self.keep_source:
+                original.source = source
             original.content = changed
             for key in ("ocr_header", "ocr_footer"):
                 if key in changed.metadata:

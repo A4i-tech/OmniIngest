@@ -2,6 +2,21 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `keep_source` on `ocr` keeps each item's content before OCR in the new `KnowledgeItem.source`. JSON output leaves it out.
+- `attach` on `extract` chooses whether the model receives the `content` of each input item or its `source`.
+
+### Changed
+
+- `recover_figures` and `drop_text_figures` read the page PDF from `item.source`. A page that `ocr` read without `keep_source` fails them with "has no source".
+
+### Removed
+
+- The `page_image` step, released in 2.0.2. Set `keep_source: true` on `ocr` instead, and use `attach: source` where the model needs the page.
+
 ## [2.0.2] - 2026-12-18
 
 ### Added

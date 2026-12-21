@@ -99,6 +99,7 @@ class KnowledgeItem(BaseModel):
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
     content: ByteContent
+    source: ByteContent | None = Field(default=None, description="Content before OCR replaced it, kept when ocr runs with keep_source")
     id: UUID = Field(default_factory=uuid4, description="Unique identifier for the knowledge item")
     tenant_id: UUID | None = Field(default=None, description="Identifier for the associated tenant or organization")
     source_uri: str | None = Field(default=None, description="Origin URI of the raw data")

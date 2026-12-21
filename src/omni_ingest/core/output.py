@@ -42,7 +42,7 @@ async def json_dump_context(ctx: IngestionContext[ResolvedResource]) -> dict[str
     return {
         "resource": {**await _json_dump_content(ctx.resource.content, ctx), **ctx.resource.model_dump(mode="json", exclude={"content"})},
         "metadata": ctx.metadata,
-        "items": [{**await _json_dump_content(item.content, ctx), **item.model_dump(mode="json", exclude={"content"})} for item in ctx.items],
+        "items": [{**await _json_dump_content(item.content, ctx), **item.model_dump(mode="json", exclude={"content", "source"})} for item in ctx.items],
     }
 
 

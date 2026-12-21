@@ -68,9 +68,9 @@ def _item_from_doc(doc: ItemDoc) -> KnowledgeItem:
     )
 
 
-async def _content(item: KnowledgeItem, ctx: IngestionContext) -> str | BinaryContent:
-    content_type = await item.content.content_type(ctx)
-    return await item.content.decode(ctx) if content_type.startswith("text/") else BinaryContent(data=await item.content.read(ctx), media_type=content_type)
+async def _content(content: ByteContent, ctx: IngestionContext) -> str | BinaryContent:
+    content_type = await content.content_type(ctx)
+    return await content.decode(ctx) if content_type.startswith("text/") else BinaryContent(data=await content.read(ctx), media_type=content_type)
 
 
 class ExtractAssertion(BaseModel):
@@ -96,6 +96,7 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
     path: JqExpression = Field(..., description="jq path where extracted output is written")
     foreach: JqExpression = Field(default=".items[]", description="jq expression selecting documents to extract from")
     input: JqExpression = Field(default=".text", description="jq expression selecting prompt input")
+    attach: Literal["content", "source"] = Field(default="content", description="Which content of each input item the model receives. source is the content before OCR, kept by ocr with keep_source")
     context: JqExpression | None = Field(default=None, description="jq expression selecting extra prompt context")
     mode: Literal["direct", "buffered"] = Field(default="direct", description="How selected input is supplied to the model")
     assertions: list[ExtractAssertion] = Field(default_factory=list, description="LLM retry assertions")
@@ -105,6 +106,13 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
         output = self.json_schema if isinstance(self.json_schema, dict) else jq.compile(self.json_schema).input_value(item).first()
         schema = {"type": "object", "properties": {"output": output}, "required": ["output"]}
         return generate_dynamic_models(schema, config=GenerateConfig(formatters=[]))["Model"]
+
+    def _attached(self, item: KnowledgeItem) -> ByteContent:
+        if self.attach == "content":
+            return item.content
+        if item.source is None:
+            raise ValueError(f"Item {item.id} has no source. Run ocr with keep_source before a step that attaches the source.")
+        return item.source
 
     async def run(self, ctx: IngestionContext) -> StepResult:
         if not ctx.items:
@@ -155,7 +163,7 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
                 user_prompt = [
                     self.prompt,
                     *([prompt_context] if prompt_context is not None else []),
-                    *[await _content(item_by_id[item_id], ingestion_ctx) for item_id in item_ids],
+                    *[await _content(self._attached(item_by_id[item_id]), ingestion_ctx) for item_id in item_ids],
                 ]
             else:
                 user_prompt = [self.prompt, *([prompt_context] if prompt_context is not None else []), prompt_input]
@@ -187,7 +195,7 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
                 content = [f"Item {ctx.deps.cursor} of {len(ctx.deps.buffered_ids)}"]
                 if ctx.deps.cursor >= len(ctx.deps.buffered_ids):
                     content.append("This is the final item. You can no longer call this tool.")
-                return [*content, await _content(item, ingestion_ctx)]
+                return [*content, await _content(self._attached(item), ingestion_ctx)]
 
             item = _item_of(item_doc, item_by_id)
             page = item.metadata.get("page") if item is not None else None
@@ -228,6 +236,7 @@ class TransformAgent(BaseModel, Step):
                 item.metadata = doc.metadata
             else:
                 item = _item_from_doc(doc)
+                item.source = source[doc.id].source if doc.id in source else None
             ctx.items.append(item)
         if not ctx.items:
             return StepResult(status=StepStatus.SKIPPED, error="Transform produced no items", metadata={"items_in": count, "items_out": 0})

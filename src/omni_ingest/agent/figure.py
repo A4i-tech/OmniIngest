@@ -22,7 +22,7 @@ from ..core.content import image_marker, markdown_content, page_items, page_text
 from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import OcrBuilderParams, OcrOutputFormat
 from ..pdf import PDFIUM, Pdf, Rect, area, intersect, visible_regions
-from .page import page_copies
+from .page import page_source
 
 DPI = 240
 COVERED_SHARE = 0.5
@@ -90,25 +90,24 @@ def _repeats_less(part: str, page_words: set[str], min_share: float) -> bool:
 
 
 async def _starts_page(ctx: IngestionContext[ResolvedResource], page: KnowledgeItem, figure: KnowledgeItem) -> bool:
-    copy = page_copies(ctx)[str(page.id)]
+    source = page_source(page)
     top = float(figure.metadata["bbox"][1])
 
     def starts_page_in_pdf(data: bytes) -> bool:
         with Pdf.open(data) as pdf:
             return top < TOP_SHARE * pdf.page(0).rect[3]
 
-    return await asyncio.get_running_loop().run_in_executor(PDFIUM, starts_page_in_pdf, await copy.content.read(ctx))
+    return await asyncio.get_running_loop().run_in_executor(PDFIUM, starts_page_in_pdf, await source.read(ctx))
 
 
 class RecoverFiguresAgent(BaseModel, Step):
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
-        copies = page_copies(ctx)
         added = []
         updates = []
         ctx.progress(0, len(pages), "recovering figures")
         for done, page in enumerate(pages, 1):
-            found = await asyncio.get_running_loop().run_in_executor(PDFIUM, _recover, await copies[str(page.id)].content.read(ctx), _figures_of(ctx, page))
+            found = await asyncio.get_running_loop().run_in_executor(PDFIUM, _recover, await page_source(page).read(ctx), _figures_of(ctx, page))
             recovered = []
             for box, png in found:
                 figure_id = uuid.uuid4()
