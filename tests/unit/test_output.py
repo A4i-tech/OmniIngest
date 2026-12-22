@@ -6,7 +6,7 @@ import fsspec
 import pytest
 
 from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource, StepStatus
-from omni_ingest.core.output import BrfFileOutput, GraphStoreOutput, JsonFileOutput, MarkdownDirOutput, MongoDocumentOutput, Output, OutputResult, StdoutOutput, VectorStoreOutput, parse
+from omni_ingest.core.output import BrfFileOutput, GraphStoreOutput, JsonFileOutput, MarkdownDirOutput, MongoDocumentOutput, Output, OutputResult, StdoutOutput, VectorStoreOutput, json_dump_context, parse
 from omni_ingest.core.pipeline import IngestionContext
 from omni_ingest.port.graph_store import InMemoryGraphStore
 
@@ -242,8 +242,6 @@ async def test_write_many_skipped_is_not_failure(vector_store):
 
 @pytest.mark.asyncio
 async def test_json_dump_context_leaves_out_the_source_of_an_item():
-    from omni_ingest.core.output import json_dump_context
-
     ctx = create_ctx(InMemoryGraphStore(), "x")
     page = KnowledgeItem(content=ByteContent.from_bytes(b"# text", content_type="text/markdown"))
     page.source = ByteContent.from_bytes(b"%PDF page", content_type="application/pdf")

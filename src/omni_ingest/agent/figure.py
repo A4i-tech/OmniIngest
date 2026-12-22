@@ -195,8 +195,6 @@ def xy_order(items: list[tuple[int, Rect]]) -> list[int]:
 
 
 class PlaceFiguresAgent(BaseModel, Step):
-    """Put every figure after the text block that precedes it on the source page, from the page's geometry. Text keeps the OCR order."""
-
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
         moved = 0
@@ -242,8 +240,6 @@ class PlaceFiguresAgent(BaseModel, Step):
 
 
 class PlaceTableFiguresAgent(BaseModel, Step):
-    """Put each figure that sits inside a table of the source PDF into that table's cell, using the table's ruled grid."""
-
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
         placed = 0

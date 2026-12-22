@@ -6,14 +6,19 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ### Added
 
-- `place_table_figures` puts a figure that sits in a ruled table of the source PDF into that table's cell. `place_figures` puts every other figure after the text block that precedes it on the source page.
+- `place_table_figures` puts a figure that sits in a ruled table of the source PDF into that table's cell.
+- `place_figures` puts every other figure after the text block that precedes it on the source page.
 - `extract` has `on_error`, a jq expression that gives the output when the model fails on a document.
-- `build_page` takes the printed label of each list item from a `list_labels` list on the page, and a list label can be lettered, Roman or Devanagari.
+- `build_page` takes the printed label of each list item from a `list_labels` list on the page, and a list label can be a number, a letter, a Roman numeral or a letter of another script.
 - `keep_source` on `ocr` keeps each item's content before OCR in the new `KnowledgeItem.source`. JSON output leaves it out.
 - `attach` on `extract` chooses whether the model receives the `content` of each input item or its `source`.
 
 ### Changed
 
+- `decode_codes` writes a paragraph that holds a Markdown link `[caption or address](address)` for a figure that is only QR codes, where it used to write the bare address. A consumer that reads `remediation.blocks[].text` as a URL must read the link.
+- `build_page` sets `remediation.blocks[].markers` from `list_labels`, or from the OCR numbering when there are none, and removes the label from `items` when the OCR left it in the item text.
+- `parse_page` reads a line that starts with a lettered, Roman-numeral or native-script label such as `(a)`, `(iii)` or `b.` as a list item.
+- `build_page` no longer flags a recovered figure with "figure added by a recovery step, check its place". `place_figures` sets `order_note` when it cannot place a figure.
 - `recover_figures` and `drop_text_figures` read the page PDF from `item.source`. A page that `ocr` read without `keep_source` fails them with "has no source".
 
 ### Removed

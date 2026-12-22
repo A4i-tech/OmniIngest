@@ -10,7 +10,7 @@ from PIL import Image
 
 from omni_ingest.agent import figure as figure_module
 from omni_ingest.agent.document import OcrAgent
-from omni_ingest.agent.figure import DecodeCodesAgent, DropTextFiguresAgent, PlaceFiguresAgent, RecoverFiguresAgent, xy_order
+from omni_ingest.agent.figure import DecodeCodesAgent, DropTextFiguresAgent, PlaceFiguresAgent, PlaceTableFiguresAgent, RecoverFiguresAgent, xy_order
 from omni_ingest.agent.page import BuildPageAgent, ParsePageAgent, RemediationBlock
 from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
 from omni_ingest.core.ocr import OcrOutputFormat
@@ -20,7 +20,6 @@ from omni_ingest.pdf import PDFIUM, Pdf
 
 def create_ctx(items):
     return IngestionContext(resource=ResolvedResource(uri="", content=ByteContent()), items=items)
-
 
 
 async def _parse_page_blocks(markdown):
@@ -332,27 +331,6 @@ async def test_build_page_flagged_label_flags_the_figure_block():
     assert (figure["review_needed"], figure["review_reason"]) == (True, "Rulr may be a letter error")
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 async def test_build_page_ignores_a_list_marked_as_a_label_and_flags_it():
     metadata = await _build_page('<image id="a"/>\n\n1. Root\n2. Stem', [("b1", "keep", ""), ("b2", "keep", "", "b1")])
 
@@ -512,9 +490,9 @@ def _pdf_with_images(boxes, width=600, height=800):
     return out.getvalue()
 
 
-async def _recover_figures(boxes, ocr_figure_boxes=(), with_copy=True, ocr_extra=None, encoding="utf-8", text="Body text"):
+async def _recover_figures(boxes, ocr_figure_boxes=(), with_source=True, ocr_extra=None, encoding="utf-8", text="Body text"):
     page = KnowledgeItem(content=ByteContent.from_bytes(text.encode(encoding), content_type="text/markdown", content_encoding=encoding), metadata={"page": 1})
-    if with_copy:
+    if with_source:
         page.source = ByteContent.from_bytes(_pdf_with_images(boxes), content_type="application/pdf")
     ocr_figures = [
         KnowledgeItem(
@@ -555,9 +533,6 @@ async def test_recover_figures_leaves_a_page_with_no_images_unchanged():
     assert await page.content.decode(ctx) == "Body text"
 
 
-
-
-
 def _png(size=(8, 8)):
     out = io.BytesIO()
     Image.new("RGB", size, "white").save(out, format="PNG")
@@ -576,7 +551,7 @@ def _codes_png(codes):
     return out.getvalue()
 
 
-async def _drop_text_figures(page_text, figures, crop_text, images=None, marker='<image id="{}"/>', mode="text", recovered=(), record=None, encoding="utf-8", with_copy=True, min_share=None):
+async def _drop_text_figures(page_text, figures, crop_text, images=None, marker='<image id="{}"/>', mode="text", recovered=(), record=None, encoding="utf-8", with_source=True, min_share=None):
     page = KnowledgeItem(content=ByteContent.from_bytes(page_text.encode(encoding), content_type="text/markdown", content_encoding=encoding), metadata={"page": 1})
     items = [page]
     by_bytes = {}
@@ -597,7 +572,7 @@ async def _drop_text_figures(page_text, figures, crop_text, images=None, marker=
         content = ByteContent.from_bytes(data, content_type="image/png")
         items.append(KnowledgeItem(id=uuid.uuid4(), content=content, metadata=metadata))
     page.content = ByteContent.from_bytes((page_text + "".join("\n\n" + marker.format(item.id) for item in items[1:])).encode(encoding), content_type="text/markdown", content_encoding=encoding)
-    if with_copy:
+    if with_source:
         page.source = ByteContent.from_bytes(_pdf_with_images([], width=600, height=800), content_type="application/pdf")
     ctx = create_ctx(items)
 
@@ -750,24 +725,6 @@ def _order(metadata):
     return [block["text"] or block["image_id"] for block in metadata["remediation"]["blocks"]]
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 async def test_build_page_drops_a_recovered_figure_records_it_and_removes_its_image():
     figure_id = uuid.uuid4()
     figure = KnowledgeItem(id=figure_id, content=ByteContent.from_bytes(b"png", content_type="image/png"), metadata={"kind": "image"})
@@ -799,9 +756,6 @@ async def test_build_page_does_not_flag_a_colour_that_is_the_observation_itself(
     assert [block["review_needed"] for block in metadata["remediation"]["blocks"]] == [False, False]
 
 
-
-
-
 async def test_build_page_flags_a_colour_pointer_without_a_suggestion_when_the_hint_is_empty():
     metadata = await _build_page("Look at the red line.", [("b1", "keep", "")], colours={"b1": ("pointer", "")})
 
@@ -814,12 +768,6 @@ async def test_build_page_does_not_flag_a_figure_for_colour():
 
     (block,) = metadata["remediation"]["blocks"]
     assert block["review_needed"] is False
-
-
-
-
-
-
 
 
 async def test_parse_page_names_the_page_when_its_content_is_not_text():
@@ -861,7 +809,7 @@ async def test_drop_text_figures_names_a_figure_that_has_no_position():
 
 async def test_recover_figures_raises_when_a_page_has_no_source():
     with pytest.raises(RuntimeError, match="no source"):
-        await _recover_figures([(50, 50, 250, 250)], with_copy=False)
+        await _recover_figures([(50, 50, 250, 250)], with_source=False)
 
 
 async def test_recover_figures_names_an_ocr_figure_that_has_no_page_size():
@@ -1085,9 +1033,6 @@ async def test_build_page_records_a_dropped_list_and_a_dropped_table_in_full():
     assert [line for line in tabled["value"].split("\n") if line] == ["H1", "H2", "a", "b"]
 
 
-
-
-
 async def test_the_page_and_figure_steps_build_from_a_pipeline_file(tmp_path):
     names = ["recover_figures", "drop_text_figures", "parse_page", "build_page", "decode_codes"]
     config = tmp_path / "pages.yaml"
@@ -1208,7 +1153,7 @@ async def test_drop_text_figures_stops_after_the_time_limit(monkeypatch):
 
 async def test_drop_text_figures_names_a_page_without_a_source():
     with pytest.raises(RuntimeError, match="Page 1 .*has no source. Run ocr with keep_source first."):
-        await _drop_text_figures("Plants make food.", [("box", [0, 0, 100, 700], "pdf", "text_only")], {"box": "New words here"}, with_copy=False)
+        await _drop_text_figures("Plants make food.", [("box", [0, 0, 100, 700], "pdf", "text_only")], {"box": "New words here"}, with_source=False)
 
 
 async def test_drop_text_figures_ignores_a_code_without_text(monkeypatch):
@@ -1279,9 +1224,6 @@ async def test_build_page_accepts_null_optional_decision_fields():
     assert (block["text"], block["review_needed"]) == ("Body.", False)
 
 
-
-
-
 async def test_build_page_keeps_the_members_of_a_note_as_their_own_blocks():
     metadata = await _build_page("A note\n\n- one\n- two\n\nAfter.", [("b1", "keep", ""), ("b2", "keep", ""), ("b3", "keep", "")])
 
@@ -1292,14 +1234,14 @@ async def test_build_page_keeps_the_members_of_a_note_as_their_own_blocks():
     ("markdown", "markers"),
     [("(a) one\n(b) two", ["(a)", "(b)"]), ("a. one\nb. two", ["a.", "b."]), ("(i) one\n(ii) two", ["(i)", "(ii)"]), ("(क) एक\n(ख) दो", ["(क)", "(ख)"])],
 )
-async def test_parse_page_reads_lettered_roman_and_devanagari_lines_as_one_list(markdown, markers):
+async def test_build_page_reads_lettered_roman_and_native_script_lines_as_one_list(markdown, markers):
     metadata = await _build_page(markdown, [("b1", "keep", "")])
 
     (block,) = metadata["remediation"]["blocks"]
     assert (block["type"], block["markers"]) == ("list", markers)
 
 
-async def test_build_page_takes_the_printed_labels_from_the_decision_and_flags_a_difference():
+async def test_build_page_takes_the_printed_labels_from_the_page_list_labels_and_flags_a_difference():
     metadata = await _build_page("1. one\n2. two", [("b1", "keep", "")], labels={"b1": ["(a)", "(b)"]})
 
     (block,) = metadata["remediation"]["blocks"]
@@ -1366,9 +1308,6 @@ async def test_drop_text_figures_min_share_changes_the_result():
 async def test_build_page_raises_when_markers_do_not_match_kept_figures():
     with pytest.raises(RuntimeError, match="do not match kept figure blocks"):
         await _build_page('<image id="a"/>', [], blocks=[])
-
-
-
 
 
 async def test_decode_codes_names_a_figure_with_no_parent_page():
@@ -1577,10 +1516,7 @@ async def test_ocr_keeps_no_source_by_default():
 
 @pytest.mark.asyncio
 async def test_a_failed_code_read_keeps_the_figure(monkeypatch):
-    import io
-
     import zxingcpp
-    from PIL import Image
 
     from omni_ingest.agent.figure import _read_codes_of
 
@@ -1616,8 +1552,6 @@ def _figure_block(block_id):
 
 
 def test_place_table_figures_puts_a_figure_in_the_cell_its_centre_is_in():
-    from omni_ingest.agent.figure import PlaceTableFiguresAgent
-
     blocks = [_table_block(), _figure_block("f1"), _figure_block("f2")]
     boxes = {"f1": (300.0, 180.0, 360.0, 240.0), "f2": (300.0, 260.0, 360.0, 320.0)}
 
@@ -1628,8 +1562,6 @@ def test_place_table_figures_puts_a_figure_in_the_cell_its_centre_is_in():
 
 
 def test_place_table_figures_leaves_a_figure_outside_the_table_alone():
-    from omni_ingest.agent.figure import PlaceTableFiguresAgent
-
     blocks = [_table_block(), _figure_block("f1")]
 
     placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID], {"f1": (10.0, 10.0, 50.0, 50.0)})
@@ -1639,8 +1571,6 @@ def test_place_table_figures_leaves_a_figure_outside_the_table_alone():
 
 
 def test_place_table_figures_does_not_guess_when_the_grid_has_a_different_number_of_rows():
-    from omni_ingest.agent.figure import PlaceTableFiguresAgent
-
     blocks = [_table_block(rows=(("spade", ""), ("rake", ""))), _figure_block("f1")]
 
     placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID], {"f1": (300.0, 210.0, 360.0, 290.0)})
@@ -1649,8 +1579,6 @@ def test_place_table_figures_does_not_guess_when_the_grid_has_a_different_number
 
 
 def test_place_table_figures_does_not_guess_between_two_equal_grids():
-    from omni_ingest.agent.figure import PlaceTableFiguresAgent
-
     blocks = [_table_block(), _figure_block("f1")]
 
     placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID, GRID], {"f1": (300.0, 210.0, 360.0, 290.0)})
@@ -1659,8 +1587,6 @@ def test_place_table_figures_does_not_guess_between_two_equal_grids():
 
 
 def test_table_grids_reads_the_ruled_rows_and_columns_of_a_pdf_table():
-    import io
-
     pdf = pdfium.PdfDocument.new()
     pdf.new_page(500, 500)
     out = io.BytesIO()
@@ -1697,8 +1623,6 @@ def _placed_figure(block_id, image_id):
 
 
 def _place_figures(lines, blocks, boxes):
-    from omni_ingest.pdf import Pdf
-
     with Pdf.open(_text_pdf(lines)) as pdf:
         source = pdf.page(0).word_boxes()
     return PlaceFiguresAgent._place(blocks, source, boxes)[0]
