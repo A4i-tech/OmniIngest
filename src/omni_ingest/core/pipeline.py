@@ -150,7 +150,7 @@ class PipelineRunner:
     Steps in a stage run concurrently against the same ingestion context.
     """
 
-    def __init__(self, steps: list[Step] | Mapping[str, list[Step]], pipeline_version_id: UUID | None = None, toolsets: Mapping[str, AbstractToolset] = {}, logger: logging.Logger | None = None, step_descriptions: Mapping[int, str] | None = None, step_validations: Mapping[int, list[ValidationCheck]] | None = None):
+    def __init__(self, steps: list[Step] | Mapping[str, list[Step]], pipeline_version_id: UUID | None = None, toolsets: Mapping[str, AbstractToolset] = {}, logger: logging.Logger | None = None, step_descriptions: Mapping[int, str] | None = None, step_validations: Mapping[int, list[ValidationCheck]] | None = None, step_names: Mapping[int, str] | None = None):
         self.stages = dict(steps) if isinstance(steps, Mapping) else {f"stage-{i}-{uuid4().hex[:8]}": [step] for i, step in enumerate(steps, 1)}
         self.steps = [step for stage in self.stages.values() for step in stage]
         for stage, stage_steps in self.stages.items():
@@ -162,6 +162,7 @@ class PipelineRunner:
         self.output_result: OutputResult | None = None
         self.step_descriptions = dict(step_descriptions or {})
         self.step_validations = dict(step_validations or {})
+        self.step_names = dict(step_names or {})
 
         if logger is None:
             logger = logging.getLogger(__name__)
@@ -289,7 +290,7 @@ class PipelineRunner:
     async def _run_step(self, ctx: IngestionContext[ResolvedResource], step_name: str, step: Step, validation: list[ValidationCheck]) -> StepResult:
         token = _CURRENT_STEP.set((step_name, step))
         try:
-            with trace_scope(session_id=session_id(ctx), step=step_name):
+            with trace_scope(session_id=session_id(ctx), step=self.step_names.get(id(step), step_name)):
                 if skipped := self._validate(ctx, validation, {"condition"})[0]:
                     return skipped.model_copy(update={"status": StepStatus.SKIPPED})
                 failed, stop_validation = self._validate(ctx, validation, {"before", "plain"})
@@ -392,6 +393,7 @@ def create_pipeline_from_config(config_path: Path, factory: StepFactory | None =
     stages: dict[str, list[Step]] = {}
     descriptions = {}
     validations = {}
+    names = {}
     for s in _flatten_steps(_resolve_pipeline_steps(config, config_args or {}, config_path), config_path.parent, factory):
         stage = s.stage if s.stage is not None else f"stage-{len(stages) + 1}-{uuid4().hex[:8]}"
         if stage in stages and stage != next(reversed(stages)):
@@ -399,13 +401,15 @@ def create_pipeline_from_config(config_path: Path, factory: StepFactory | None =
         cls = get_step_class(s.agent, factory)
         kwargs = _resolve_step_kwargs(cls, s.config, {})
         step = cls(**kwargs)
+        if s.name:
+            names[id(step)] = s.name
         if s.description:
             descriptions[id(step)] = s.description
         if s.validation:
             validations[id(step)] = s.validation
         stages.setdefault(stage, []).append(step)
     toolsets = {k: MCPToolset(Client(MCPConfig(mcpServers={k: v}).to_dict())) for k, v in config.tool_vendors.items()}
-    return PipelineRunner(steps=stages, toolsets=toolsets, step_descriptions=descriptions, step_validations=validations)
+    return PipelineRunner(steps=stages, toolsets=toolsets, step_descriptions=descriptions, step_validations=validations, step_names=names)
 
 
 def _load_pipeline_config(path: Path) -> PipelineConfig:
@@ -459,6 +463,7 @@ def _resolve_pipeline_steps(config: PipelineConfig, overrides: dict[str, Any], c
     return [
         StepConfig(
             agent=step.agent,
+            name=step.name,
             description=step.description,
             stage=step.stage,
             config=_interpolate_value(step.config, {"config": values}),

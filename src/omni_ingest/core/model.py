@@ -252,6 +252,7 @@ class ValidationCheck(BaseModel):
 
 class StepConfig(BaseModel):
     agent: str = Field(..., description="The registry name of the agent to execute")
+    name: str | None = Field(default=None, description="Step name in trace tags. Defaults to the agent name")
     description: str | None = Field(default=None, description="Human-readable step label")
     stage: str | None = Field(default=None, description="Execution stage shared by concurrently running steps")
     config: dict[str, Any] = Field(default_factory=dict, description="Step-specific configuration parameters")

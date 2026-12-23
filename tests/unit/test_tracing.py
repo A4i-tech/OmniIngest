@@ -1,10 +1,19 @@
 import sys
 import types
 from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
+from pydantic import SecretStr
 
+from omni_ingest.agent.document import OcrAgent
 from omni_ingest.core import tracing
+from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
+from omni_ingest.core.pipeline import IngestionContext, create_pipeline_from_config
+from omni_ingest.port.metadata_store import NullMetadataStore
+from omni_ingest.port.ocr import default_factory
 
 
 def test_no_langfuse_runs_body(monkeypatch):
@@ -92,3 +101,76 @@ def test_session_id_prefers_trace_session():
     assert tracing.session_id(Ctx) == "job-1"
     Ctx.metadata = {}
     assert tracing.session_id(Ctx) == "run"
+
+
+@pytest.fixture
+def spans(monkeypatch):
+    pytest.importorskip("langfuse", minversion="3.9")
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(tracing, "_tracer", provider.get_tracer("omni_ingest"))
+    return exporter
+
+
+def test_model_span_has_gen_ai_attributes_and_tags(spans):
+    with tracing.trace_scope(session_id="job-1", step="ocr"):
+        with tracing.model_span("ocr", "mistral", "ocr-model", page=3):
+            pass
+    [span] = spans.get_finished_spans()
+    assert span.name == "ocr ocr-model"
+    assert span.attributes["gen_ai.operation.name"] == "ocr"
+    assert span.attributes["gen_ai.provider.name"] == "mistral"
+    assert span.attributes["gen_ai.request.model"] == "ocr-model"
+
+
+@pytest.mark.parametrize("engine", ["mistral", "azure_mistral"])
+async def test_mistral_ocr_emits_one_span_per_page(spans, engine):
+    page = SimpleNamespace(markdown="text", images=[], index=0, header=None, footer=None, dimensions=None)
+
+    class Client:
+        def __init__(self, **_):
+            self.ocr = SimpleNamespace(process_async=self.process)
+
+        async def process(self, **_):
+            return SimpleNamespace(pages=[page])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+    items = [KnowledgeItem(content=ByteContent.from_bytes(b"%PDF", "application/pdf"), tenant_id=uuid4(), source_uri="a.pdf", metadata={"page": n}) for n in (1, 2)]
+    ctx = IngestionContext(resource=ResolvedResource(uri="a.pdf", content=items[0].content), items=items)
+    ctx.ocr_factory = default_factory()
+    with patch("omni_ingest.port.ocr.settings") as s, patch("omni_ingest.port.ocr.Mistral", Client), patch("omni_ingest.port.ocr.MistralAzure", Client):
+        s.mistral_ocr_api_key, s.mistral_ocr_model, s.mistral_ocr_endpoint = SecretStr("k"), "m", "https://example.com/"
+        with tracing.trace_scope(session_id="job-1", step="ocr"):
+            await OcrAgent(engine=engine).run(ctx)
+
+    finished = spans.get_finished_spans()
+    assert [s.attributes["gen_ai.provider.name"] for s in finished] == [engine, engine]
+
+
+async def test_step_name_replaces_agent_name_in_trace_tag(tmp_path, monkeypatch):
+    seen = []
+
+    @contextmanager
+    def record(session_id=None, **attrs):
+        seen.append(attrs["step"])
+        yield
+
+    monkeypatch.setattr("omni_ingest.core.pipeline.trace_scope", record)
+    config = tmp_path / "p.yaml"
+    config.write_text("steps:\n  - agent: text\n    name: decide\n  - agent: text\n")
+    runner = create_pipeline_from_config(config)
+    ctx = IngestionContext(resource=ResolvedResource(uri="a.txt", content=ByteContent.from_bytes(b"hi", "text/plain")), store=NullMetadataStore())
+    async for _ in runner._run(ctx, 0):
+        pass
+
+    assert seen == ["decide", "text"]

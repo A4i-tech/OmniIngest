@@ -380,15 +380,16 @@ Embedder.instrument_all(settings)
 OmniIngest tags each model call with three values:
 
 - The Langfuse session. This is `ctx.metadata["trace_session"]`, or the run ID if you do not set it.
-- The step name.
-- The `page` of the extract item.
+- The step name. This is the `name` of the step in the pipeline YAML, or the agent name if the step has no `name`.
+- The `page` of the `extract` or `ocr` item.
+
+Mistral, Sarvam and Azure Document Intelligence OCR calls do not go through pydantic-ai. OmniIngest emits an OpenTelemetry span for each of them on the global tracer provider. The span holds the provider, model, page and duration. It holds no prompt or document content.
 
 The tags do nothing when Langfuse is not installed. They also do nothing when the host app did not set up Langfuse.
 
 OmniIngest does not trace these calls:
 
 - Translator calls and speech-to-text calls that use the OpenAI client directly.
-- Mistral and Sarvam OCR calls.
 
 ## PDF handling
 
