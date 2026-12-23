@@ -22,7 +22,9 @@ from ..port.ocr import image_marker
 
 def figure_item(parent: KnowledgeItem, page_number: int, rect: Rect, png: bytes, id: uuid.UUID | None = None) -> KnowledgeItem:
     metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "bbox_unit": "pt", "source": "pdf"}
-    return KnowledgeItem(id=id or uuid.uuid4(), content=ByteContent.from_bytes(png, content_type="image/png", content_encoding="binary"), tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata)
+    content = ByteContent.from_bytes(png, content_type="image/png", content_encoding="binary")
+    content.metadata["page"] = page_number  # for the page tag when this figure is read by OCR
+    return KnowledgeItem(id=id or uuid.uuid4(), content=content, tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata)
 
 
 class ImageExtractionAgent(BaseModel, Step):
@@ -210,6 +212,8 @@ class OcrAgent(BaseModel, Step):
                 page = original.metadata.get("page")
                 if page is None:
                     page = figure.content.metadata.get("page")
+                else:
+                    figure.content.metadata["page"] = page  # engines number pages within the chunk they read
                 extracted.append(KnowledgeItem(
                     id=figure.id,
                     content=figure.content,
