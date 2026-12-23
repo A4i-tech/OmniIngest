@@ -16,7 +16,7 @@ from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, Ste
 from ..port.ocr import IMAGE_MARKER
 
 HEADING = re.compile(r"(#{1,6})\s+(.+)")
-LABEL = r"\(?(?:\d{1,3}|[^\W\d_A-Z]|[ivx]{2,4})[.)]"
+LABEL = r"\(?(?:\d{1,3}|[^\W\d_]|[ivxIVX]{2,4})[.)]"
 BULLET = "-*+•◦▪●■◆"
 SEPARATOR_CELL = re.compile(r":?-+:?")
 
@@ -108,6 +108,8 @@ class ListStyle(BaseModel):
 
 
 class ParsePageAgent(ListStyle, Step):
+    label_blocklist: list[str] = Field(default_factory=list, description="Markers that never start a list item, such as Q.")
+
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         list_item = re.compile(rf"(?P<marker>[{re.escape(self.bullets)}]|{self.label_pattern.pattern})\s+(?P<text>\S.*)")
         pages = page_items(ctx)
@@ -154,7 +156,7 @@ class ParsePageAgent(ListStyle, Step):
                     cells = [[cell.strip() for cell in line.strip("|").split("|")] for line in lines]
                     separator = [row for row in cells[1:2] if all(SEPARATOR_CELL.fullmatch(cell) for cell in row)]
                     block.update(type="table", text="", header=cells[0], rows=cells[1 + len(separator) :])
-                elif all(line_matches := [list_item.match(line) for line in lines]):
+                elif all(line_matches := [match if (match := list_item.match(line)) and match["marker"] not in self.label_blocklist else None for line in lines]):
                     parts = [part for part in line_matches if part is not None]
                     levels: list[int] = []
                     depths: list[int] = []

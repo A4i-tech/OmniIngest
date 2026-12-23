@@ -1894,7 +1894,7 @@ async def test_build_page_accepts_an_empty_removed_field():
     assert page.metadata["remediation"]["blocks"][0]["text"] == "Body."
 
 
-@pytest.mark.parametrize("line", ["Q. What is a square?", "1947. India became independent.", "– Rabindranath Tagore"])
+@pytest.mark.parametrize("line", ["1947. India became independent.", "– Rabindranath Tagore"])
 async def test_parse_page_leaves_ordinary_text_as_a_paragraph(line):
     blocks = await _parse_page_blocks(line)
 
@@ -2065,3 +2065,12 @@ async def test_place_by_layout_counts_a_moved_figure_and_reports_progress():
     result = await PlaceByLayoutAgent().run(ctx)
 
     assert (result.metadata["moved"], steps) == (1, [(0, 1), (1, 1)])
+
+
+@pytest.mark.parametrize("markdown, expected", [("(I) one\n(II) two\n10. three", ["(I)", "(II)", "10."]), ("Q. why", [])])
+async def test_parse_page_leaves_a_blocked_marker_out_of_lists(markdown, expected):
+    page = KnowledgeItem(content=ByteContent.from_bytes(markdown.encode(), content_type="text/markdown"), metadata={"page": 1})
+
+    await ParsePageAgent(label_blocklist=["Q."]).run(create_ctx([page]))
+
+    assert page.metadata["blocks"][0]["markers"] == expected

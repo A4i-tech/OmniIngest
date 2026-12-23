@@ -9,7 +9,8 @@ This release is 3.0.0. It removes `page_image`, `box_of`, `after_of` and `drop_t
 ### Added
 
 - `bbox_unit` on a figure item says whether `bbox` is in points (`pt`, set by `recover_figures` and `image_extraction`) or pixels. The figure steps read it where they used `source: pdf`.
-- `label_pattern` and `bullets` on `parse_page` and `build_page`. The default label is a number of up to three digits, a single letter that is not an ASCII capital, or a lowercase Roman numeral. The default bullets do not include the en dash and do include `◆`. The marker and the text are named groups, so a `label_pattern` can have groups of its own.
+- `label_blocklist` on `parse_page`, the markers that never start a list item.
+- `label_pattern` and `bullets` on `parse_page` and `build_page`. The default label is a number of up to three digits, a single letter, or a Roman numeral. The default bullets do not include the en dash and do include `◆`. The marker and the text are named groups, so a `label_pattern` can have groups of its own.
 - `code_templates`, `kind_key`, `code_kind` and `link_text` on `decode_codes`, and `metadata.codes` on a figure that holds codes.
 - `drop_kinds`, `kind_key` and `skip_code_figures` on `clean_figures`.
 - `blocks_key` on `parse_page`, `place_by_layout` and `build_page`. `place_by_layout` reports `unmatched_tables` and `located`.
