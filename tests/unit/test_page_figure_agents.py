@@ -548,6 +548,7 @@ async def test_recover_figures_adds_images_the_ocr_missed_and_their_markers():
 
     assert [item.metadata["kind"] for item in recovered] == ["image", "image"]
     assert [item.metadata["page"] for item in recovered] == [1, 1]
+    assert [item.content.metadata["page"] for item in recovered] == [1, 1]
     assert page.metadata["recovered_figures"] == [str(item.id) for item in recovered]
     text = await page.content.decode(ctx)
     assert text == "Body text\n\n" + "\n\n".join(f'<image id="{item.id}"/>' for item in recovered)
