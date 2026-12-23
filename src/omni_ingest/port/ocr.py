@@ -223,7 +223,7 @@ def _mistral_page_figures(page, params: OcrBuilderParams, seen: dict[str, UUID])
     return text, figures
 
 
-def _mistral_builder(params: OcrBuilderParams, *, models, utils, make_client) -> Ocr:
+def _mistral_builder(params: OcrBuilderParams, *, provider: str, models, utils, make_client) -> Ocr:
     """Shared Mistral Document AI logic. Only the client, its models, and its retry types differ per engine."""
     if params.format not in {OcrOutputFormat.MARKDOWN}:
         raise ValueError(f"Mistral Document AI only returns Markdown, got '{params.format.value}'")
@@ -245,7 +245,7 @@ def _mistral_builder(params: OcrBuilderParams, *, models, utils, make_client) ->
             content_type = await item.content_type(params.ctx)
             uri = f"data:{content_type};base64,{base64.b64encode(await item.read(params.ctx)).decode()}"
             document = models.ImageURLChunk(image_url=uri) if content_type.startswith("image/") else models.DocumentURLChunk(document_url=uri)
-            with model_span("ocr", "mistral_ai", settings.mistral_ocr_model):
+            with model_span("ocr", provider, settings.mistral_ocr_model):
                 result = await client.ocr.process_async(model=settings.mistral_ocr_model, document=document, **options)
         if not result.pages:
             raise RuntimeError("Mistral Document AI returned no pages, cannot silently produce empty OCR output")
@@ -282,7 +282,7 @@ def mistral_ocr_builder(params: OcrBuilderParams) -> Ocr:
     if settings.mistral_ocr_api_key is None:
         raise ValueError("MISTRAL_OCR_API_KEY is not configured")
     key = settings.mistral_ocr_api_key.get_secret_value()
-    return _mistral_builder(params, models=mistral_models, utils=mistral_utils,
+    return _mistral_builder(params, provider="mistral_ai", models=mistral_models, utils=mistral_utils,
                             make_client=lambda retry: Mistral(api_key=key, retry_config=retry))
 
 
@@ -291,7 +291,7 @@ def azure_mistral_ocr_builder(params: OcrBuilderParams) -> Ocr:
         raise ValueError("MISTRAL_OCR_API_KEY/MISTRAL_OCR_ENDPOINT are not configured")
     key = settings.mistral_ocr_api_key.get_secret_value()
     endpoint = str(settings.mistral_ocr_endpoint)
-    return _mistral_builder(params, models=azure_models, utils=azure_utils,
+    return _mistral_builder(params, provider="azure.ai.inference", models=azure_models, utils=azure_utils,
                             make_client=lambda retry: MistralAzure(api_key=key, server_url=endpoint, retry_config=retry))
 
 
