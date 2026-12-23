@@ -21,6 +21,7 @@ import yaml
 from fastmcp import Client
 from fastmcp.mcp_config import MCPConfig
 from jsonschema import ValidationError, validate
+from opentelemetry.trace import StatusCode
 from pydantic import PositiveInt, validate_call
 from pydantic_ai import AbstractToolset
 from pydantic_ai.embeddings import Embedder
@@ -38,7 +39,7 @@ from .ocr import OcrFactory
 from .output import Output, OutputResult
 from .protocol import ContentResolver, MetadataStore, VectorStore
 from .speech import SttFactory, TTSFactory
-from .tracing import session_id, trace_scope
+from .tracing import group_span, session_id, trace_scope
 
 DEFAULT_MAX_CONCURRENT_RESOURCES = 8
 PIPELINE_RUNNERS: dict[UUID, PipelineRunner] = {}
@@ -150,7 +151,7 @@ class PipelineRunner:
     Steps in a stage run concurrently against the same ingestion context.
     """
 
-    def __init__(self, steps: list[Step] | Mapping[str, list[Step]], pipeline_version_id: UUID | None = None, toolsets: Mapping[str, AbstractToolset] = {}, logger: logging.Logger | None = None, step_descriptions: Mapping[int, str] | None = None, step_validations: Mapping[int, list[ValidationCheck]] | None = None, step_names: Mapping[int, str] | None = None):
+    def __init__(self, steps: list[Step] | Mapping[str, list[Step]], pipeline_version_id: UUID | None = None, toolsets: Mapping[str, AbstractToolset] = {}, logger: logging.Logger | None = None, step_descriptions: Mapping[int, str] | None = None, step_validations: Mapping[int, list[ValidationCheck]] | None = None, step_names: Mapping[int, str] | None = None, pipeline_id: str | None = None):
         self.stages = dict(steps) if isinstance(steps, Mapping) else {f"stage-{i}-{uuid4().hex[:8]}": [step] for i, step in enumerate(steps, 1)}
         self.steps = [step for stage in self.stages.values() for step in stage]
         for stage, stage_steps in self.stages.items():
@@ -163,6 +164,7 @@ class PipelineRunner:
         self.step_descriptions = dict(step_descriptions or {})
         self.step_validations = dict(step_validations or {})
         self.step_names = dict(step_names or {})
+        self.pipeline_id = pipeline_id
 
         if logger is None:
             logger = logging.getLogger(__name__)
@@ -209,10 +211,13 @@ class PipelineRunner:
         PIPELINE_RUNNERS[ctx.run_id] = self
         try:
             result = []
-            async for e in self._run(ctx, stage):
-                event.publish(e)
-                if isinstance(e, event.PipelineStepEndEvent):
-                    result.append(e.step_result)
+            with trace_scope(session_id=session_id(ctx)), group_span(self.pipeline_id or "pipeline") as span:
+                async for e in self._run(ctx, stage):
+                    event.publish(e)
+                    if isinstance(e, event.PipelineStepEndEvent):
+                        result.append(e.step_result)
+                        if e.step_result.status == StepStatus.FAILURE:
+                            span.set_status(StatusCode.ERROR, e.step_result.error)
             success = all(r.status != StepStatus.FAILURE for r in result)
             if success:
                 await ctx.store.set_pipeline_checkpoint(ctx.run_id, None)
@@ -289,22 +294,29 @@ class PipelineRunner:
 
     async def _run_step(self, ctx: IngestionContext[ResolvedResource], step_name: str, step: Step, validation: list[ValidationCheck]) -> StepResult:
         token = _CURRENT_STEP.set((step_name, step))
+        name = self.step_names.get(id(step), step_name)
         try:
-            with trace_scope(session_id=session_id(ctx), step_type=step_name, step_name=self.step_names.get(id(step), step_name)):
-                if skipped := self._validate(ctx, validation, {"condition"})[0]:
-                    return skipped.model_copy(update={"status": StepStatus.SKIPPED})
-                failed, stop_validation = self._validate(ctx, validation, {"before", "plain"})
-                if failed:
-                    return failed
-                result = await step.run(ctx)
-                if result.status == StepStatus.SUCCESS and not stop_validation and (failed := self._validate(ctx, validation, {"after"}, result)[0]):
-                    return failed
+            with trace_scope(session_id=session_id(ctx), step_type=step_name, step_name=name), group_span(name) as span:
+                result = await self._run_validated_step(ctx, step, validation)
+                if result.status == StepStatus.FAILURE:
+                    span.set_status(StatusCode.ERROR, result.error)
                 return result
         except Exception as e:
             traceback.print_exception(e)
             return StepResult(status=StepStatus.FAILURE, error=str(e))
         finally:
             _CURRENT_STEP.reset(token)
+
+    async def _run_validated_step(self, ctx: IngestionContext[ResolvedResource], step: Step, validation: list[ValidationCheck]) -> StepResult:
+        if skipped := self._validate(ctx, validation, {"condition"})[0]:
+            return skipped.model_copy(update={"status": StepStatus.SKIPPED})
+        failed, stop_validation = self._validate(ctx, validation, {"before", "plain"})
+        if failed:
+            return failed
+        result = await step.run(ctx)
+        if result.status == StepStatus.SUCCESS and not stop_validation and (failed := self._validate(ctx, validation, {"after"}, result)[0]):
+            return failed
+        return result
 
     def _validate(self, ctx: IngestionContext[ResolvedResource], validation: list[ValidationCheck], modes: set[ValidationMode], result: StepResult | None = None) -> tuple[StepResult | None, bool]:
         doc: dict[str, Any] = {
@@ -409,7 +421,7 @@ def create_pipeline_from_config(config_path: Path, factory: StepFactory | None =
             validations[id(step)] = s.validation
         stages.setdefault(stage, []).append(step)
     toolsets = {k: MCPToolset(Client(MCPConfig(mcpServers={k: v}).to_dict())) for k, v in config.tool_vendors.items()}
-    return PipelineRunner(steps=stages, toolsets=toolsets, step_descriptions=descriptions, step_validations=validations, step_names=names)
+    return PipelineRunner(steps=stages, toolsets=toolsets, step_descriptions=descriptions, step_validations=validations, step_names=names, pipeline_id=config.pipeline_id)
 
 
 def _load_pipeline_config(path: Path) -> PipelineConfig:

@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 from typing import Any
 
 from opentelemetry import trace
+from opentelemetry.trace import Span
 
 logger = logging.getLogger(__name__)
 _tracer = trace.get_tracer("omni_ingest")
@@ -50,3 +51,11 @@ def model_span(operation: str, provider: str, model: str | None = None, page: An
     with trace_scope(page=page) if page is not None else nullcontext():
         with _tracer.start_as_current_span(f"{operation} {model or provider}", attributes=attributes):
             yield
+
+
+@contextmanager
+def group_span(name: str) -> Iterator[Span]:
+    """Parent span for a pipeline run or a step, so that their model calls form one trace."""
+    # Langfuse exports third-party spans only when they have gen_ai attributes.
+    with _tracer.start_as_current_span(name, attributes={"gen_ai.operation.name": "invoke_workflow"}) as span:
+        yield span

@@ -204,3 +204,18 @@ async def test_figure_content_keeps_the_document_page_for_later_ocr_tags():
 
     [figure] = [i for i in ctx.items if i.metadata.get("kind") == "image"]
     assert figure.content.metadata["page"] == 7
+
+
+@pytest.mark.parametrize("expression, status", [(".", "UNSET"), ('error("boom")', "ERROR")])
+async def test_run_and_step_spans_form_one_tree(spans, tmp_path, expression, status):
+    config = tmp_path / "p.yaml"
+    config.write_text(f"pipeline_id: book\nsteps:\n  - agent: transform\n    name: tidy\n    config:\n      value: '{expression}'\n")
+    ctx = IngestionContext(resource=ResolvedResource(uri="a.txt", content=ByteContent.from_bytes(b"hi", "text/plain")), store=NullMetadataStore())
+
+    await create_pipeline_from_config(config).run(ctx)
+
+    step, run = spans.get_finished_spans()
+    assert (run.name, step.name) == ("book", "tidy")
+    assert step.parent.span_id == run.context.span_id
+    assert step.attributes["gen_ai.operation.name"] == "invoke_workflow"
+    assert (step.status.status_code.name, run.status.status_code.name) == (status, status)
