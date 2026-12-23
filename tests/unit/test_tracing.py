@@ -1,3 +1,4 @@
+import hashlib
 import sys
 import types
 from contextlib import contextmanager
@@ -257,3 +258,33 @@ def test_spans_carry_plain_attributes_without_langfuse(spans, monkeypatch):
     call, after = spans.get_finished_spans()
     assert {k: v for k, v in call.attributes.items() if not k.startswith(("gen_ai", "langfuse"))} == {"session.id": "job-1", "omni_ingest.step_type": "ocr", "omni_ingest.step_name": "read", "omni_ingest.page": "3"}
     assert "omni_ingest.page" not in after.attributes
+
+
+@pytest.mark.parametrize("metadata, recorded", [({}, False), ({"trace_ocr_output": True}, True)])
+async def test_ocr_output_is_recorded_only_when_the_host_asks(spans, metadata, recorded):
+    page = SimpleNamespace(markdown="page words", images=[], index=0, header=None, footer=None, dimensions=None)
+
+    class Client:
+        def __init__(self, **_):
+            self.ocr = SimpleNamespace(process_async=self.process)
+
+        async def process(self, **_):
+            return SimpleNamespace(pages=[page])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+    item = KnowledgeItem(content=ByteContent.from_bytes(b"%PDF", "application/pdf"), tenant_id=uuid4(), source_uri="a.pdf")
+    ctx = IngestionContext(resource=ResolvedResource(uri="a.pdf", content=item.content), items=[item], metadata=metadata)
+    ctx.ocr_factory = default_factory()
+    with patch("omni_ingest.port.ocr.settings") as s, patch("omni_ingest.port.ocr.Mistral", Client):
+        s.mistral_ocr_api_key, s.mistral_ocr_model = SecretStr("k"), "m"
+        await OcrAgent(engine="mistral").run(ctx)
+
+    [span] = spans.get_finished_spans()
+    assert ("page words" in span.attributes.get("gen_ai.output.messages", "")) is recorded
+    assert span.attributes["omni_ingest.input.sha256"] == hashlib.sha256(b"%PDF").hexdigest()
+    assert (span.attributes["omni_ingest.input.media_type"], span.attributes["omni_ingest.input.size"]) == ("application/pdf", "4")

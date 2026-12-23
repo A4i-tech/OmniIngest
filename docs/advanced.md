@@ -383,7 +383,7 @@ OmniIngest tags each model call with these values:
 - `step_type`, the agent name, and `step_name`, the `name` of the step in the pipeline YAML. `step_name` is the agent name if the step has no `name`.
 - The `page` of the `extract` or `ocr` item.
 
-Mistral, Sarvam and Azure Document Intelligence OCR calls do not go through pydantic-ai. OmniIngest emits an OpenTelemetry span for each of them on the global tracer provider. The span holds the provider, model, page and duration. It holds no prompt or document content. A failed span records the error type, not the error message.
+Mistral, Sarvam and Azure Document Intelligence OCR calls do not go through pydantic-ai. OmniIngest emits an OpenTelemetry span for each of them on the global tracer provider. The span holds the provider, model, page and duration. It holds no prompt or document content by default. It describes the input by media type, size and SHA-256 hash, so that the host app can find its own copy of the file. To record the text that OCR returned, set `ctx.metadata["trace_ocr_output"] = True`. A failed span records the error type, not the error message.
 
 OmniIngest also sets `session.id`, `omni_ingest.step_type`, `omni_ingest.step_name` and `omni_ingest.page` on its own spans, where known, so that hosts without Langfuse can filter by them. Spans that pydantic-ai emits do not get these attributes; they sit under the step span.
 

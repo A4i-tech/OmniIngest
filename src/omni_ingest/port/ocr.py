@@ -31,7 +31,7 @@ from omni_ingest.parser import read_resources
 from ..core.config import settings
 from ..core.model import AgentMixin, ByteContent
 from ..core.ocr import Figure, Ocr, OcrBuilderParams, OcrFactory, OcrOutputFormat, simple
-from ..core.tracing import model_span, trace_scope
+from ..core.tracing import model_span, record_output, trace_scope
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,8 @@ def sarvam_ocr_builder(params: OcrBuilderParams) -> Ocr:
     async def one(client: SarvamAI, item: ByteContent, sem: asyncio.Semaphore):
         async with sem:
             data = await item.read(params.ctx)
-            with model_span("ocr", "sarvam", page=item.metadata.get("page")):
+            media_type = await item.content_type(params.ctx)
+            with model_span("ocr", "sarvam", page=item.metadata.get("page"), data=data, media_type=media_type) as span:
                 job = client.doc_ai.digitise(file=[data], output_format=output_format, **({"language": params.src_lang} if params.src_lang is not None else {}))
                 while True:
                     st = client.doc_ai.get_status(job_id=job.job_id)
@@ -116,8 +117,10 @@ def sarvam_ocr_builder(params: OcrBuilderParams) -> Ocr:
                 if len(resources) != 1:
                     raise RuntimeError(f"SarvamAI returned unexpected number of resources ({len(resources)})")
 
-            with zipfile.ZipFile(io.BytesIO(await resources[0].content.read(params.ctx))) as output:
-                return item, ByteContent.from_bytes(output.read(f"upload/upload.{output_format}"), params.format.mime_type)
+                with zipfile.ZipFile(io.BytesIO(await resources[0].content.read(params.ctx))) as output:
+                    text = output.read(f"upload/upload.{output_format}")
+                record_output(span, params.ctx.metadata, text.decode("utf-8", errors="replace"))
+            return item, ByteContent.from_bytes(text, params.format.mime_type)
 
     client = SarvamAI()
     async def ocr(items: AsyncIterator[ByteContent]):
@@ -174,7 +177,8 @@ def azure_di_ocr_builder(params: OcrBuilderParams) -> Ocr:
     async def one(client: DocumentIntelligenceClient, item: ByteContent, sem: asyncio.Semaphore):
         async with sem:
             data = await item.read(params.ctx)
-            with model_span("ocr", "azure_di", "prebuilt-layout", page=item.metadata.get("page")):
+            media_type = await item.content_type(params.ctx)
+            with model_span("ocr", "azure_di", "prebuilt-layout", page=item.metadata.get("page"), data=data, media_type=media_type) as span:
                 poller = await client.begin_analyze_document(
                     "prebuilt-layout",
                     AnalyzeDocumentRequest(bytes_source=data),
@@ -182,6 +186,7 @@ def azure_di_ocr_builder(params: OcrBuilderParams) -> Ocr:
                     output=[AnalyzeOutputOption.FIGURES],
                 )
                 result = await poller.result()
+                record_output(span, params.ctx.metadata, result.content)
             found, failed = await _figures(client, result, poller.details.get("operation_id"))
         changed = ByteContent.from_bytes(result.content.encode("utf-8"), params.format.mime_type)
         if found:
@@ -255,10 +260,12 @@ def _mistral_builder(params: OcrBuilderParams, *, models, utils, make_client, pr
     async def one(client, item: ByteContent, sem: asyncio.Semaphore):
         async with sem:
             content_type = await item.content_type(params.ctx)
-            uri = f"data:{content_type};base64,{base64.b64encode(await item.read(params.ctx)).decode()}"
+            data = await item.read(params.ctx)
+            uri = f"data:{content_type};base64,{base64.b64encode(data).decode()}"
             document = models.ImageURLChunk(image_url=uri) if content_type.startswith("image/") else models.DocumentURLChunk(document_url=uri)
-            with model_span("ocr", provider, settings.mistral_ocr_model, page=item.metadata.get("page")):
+            with model_span("ocr", provider, settings.mistral_ocr_model, page=item.metadata.get("page"), data=data, media_type=content_type) as span:
                 result = await client.ocr.process_async(model=settings.mistral_ocr_model, document=document, **options)
+                record_output(span, params.ctx.metadata, "\n\n".join(p.markdown for p in result.pages or []))
         if not result.pages:
             raise RuntimeError("Mistral Document AI returned no pages, cannot silently produce empty OCR output")
         texts: list[str] = []

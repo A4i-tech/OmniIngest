@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -58,18 +60,23 @@ def _span(name: str, attributes: dict[str, str]) -> Iterator[Span]:
 
 
 @contextmanager
-def model_span(operation: str, provider: str, model: str | None = None, page: Any = None) -> Iterator[None]:
+def model_span(operation: str, provider: str, model: str | None = None, page: Any = None, data: bytes | None = None, media_type: str | None = None) -> Iterator[Span]:
     """Span for a model call made through a provider SDK, which pydantic-ai does not instrument.
 
-    It carries no prompt or document content. It does nothing when the host app set up no tracer provider.
+    The input is described by type, size and hash, so that the host app can find its own copy. Nothing from
+    the document is recorded unless the caller adds it with `record_output`. It does nothing when the host app set up no tracer provider.
     """
     # Langfuse exports third-party spans only when they have gen_ai attributes.
     attributes = {"gen_ai.operation.name": operation, "gen_ai.provider.name": provider}
     if model:
         attributes["gen_ai.request.model"] = model
+    if data is not None:
+        attributes |= {"omni_ingest.input.size": str(len(data)), "omni_ingest.input.sha256": hashlib.sha256(data).hexdigest()}
+    if media_type:
+        attributes["omni_ingest.input.media_type"] = media_type
     with trace_scope(page=page) if page is not None else nullcontext():
-        with _span(f"{operation} {model or provider}", attributes):
-            yield
+        with _span(f"{operation} {model or provider}", attributes) as span:
+            yield span
 
 
 @contextmanager
@@ -78,3 +85,10 @@ def group_span(name: str) -> Iterator[Span]:
     # Langfuse exports third-party spans only when they have gen_ai attributes.
     with _span(name, {"gen_ai.operation.name": "invoke_workflow"}) as span:
         yield span
+
+
+def record_output(span: Span, metadata: dict[str, Any], text: str) -> None:
+    """Add the text a model returned to its span, when the host app asked with `trace_ocr_output`."""
+    if metadata.get("trace_ocr_output"):
+        message = {"role": "assistant", "parts": [{"type": "text", "content": text}]}
+        span.set_attribute("gen_ai.output.messages", json.dumps([message], ensure_ascii=False))
