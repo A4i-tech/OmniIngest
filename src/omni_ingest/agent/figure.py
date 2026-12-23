@@ -112,12 +112,12 @@ class RecoverFiguresAgent(BaseModel, Step):
             recovered = []
             for box, png in found:
                 figure_id = uuid.uuid4()
-                content = ByteContent.from_bytes(png, content_type="image/png", content_encoding="binary")
-                content.metadata["page"] = page.metadata["page"]  # for the page tag when this figure is read by OCR
+                figure_content = ByteContent.from_bytes(png, content_type="image/png", content_encoding="binary")
+                figure_content.metadata["page"] = page.metadata["page"]  # for the page tag when this figure is read by OCR
                 added.append(
                     KnowledgeItem(
                         id=figure_id,
-                        content=content,
+                        content=figure_content,
                         tenant_id=page.tenant_id,
                         source_uri=page.source_uri,
                         metadata={"kind": "image", "parent_id": str(page.id), "page": page.metadata["page"], "bbox": [round(v, 3) for v in box], "source": "pdf"},
