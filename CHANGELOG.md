@@ -2,9 +2,9 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [2.0.3rc1] - 2026-12-23
 
-This release is 3.0.0. It removes `page_image`, `box_of`, `after_of` and `drop_text_figures`, and changes the output of `decode_codes` and `build_page`. Finish or restart runs that 2.0.2 checkpointed before you upgrade: their items do not have the new item fields.
+This release is 2.0.3. It removes `page_image`, `box_of`, `after_of` and `drop_text_figures`, and changes the output of `decode_codes` and `build_page`. Finish or restart runs that 2.0.2 checkpointed before you upgrade: their items do not have the new item fields.
 
 ### Added
 
