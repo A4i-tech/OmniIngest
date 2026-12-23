@@ -389,6 +389,15 @@ OmniIngest also sets `session.id`, `omni_ingest.step_type`, `omni_ingest.step_na
 
 OmniIngest also opens a span for each pipeline run and each step, so the calls of one run form one trace. A step span is named by `step_name`. The trace and its run span are named by `ctx.metadata["trace_name"]`. If the host app does not set it, the name is the `pipeline_id` followed by `trace_session`, when set. A trace name needs a Langfuse version that supports `trace_name`; older versions keep the other tags.
 
+OmniIngest spans go to the global tracer provider. If the host app gives Langfuse its own provider, it must pass the same provider to OmniIngest and to pydantic-ai. Otherwise model calls appear without their step.
+
+```python
+from omni_ingest.core.tracing import set_tracer_provider
+
+set_tracer_provider(provider)
+Agent.instrument_all(InstrumentationSettings(tracer_provider=provider, include_content=False))
+```
+
 The tags do nothing when Langfuse is not installed. They also do nothing when the host app did not set up Langfuse.
 
 OmniIngest does not trace these calls:

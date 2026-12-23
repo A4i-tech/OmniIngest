@@ -7,11 +7,21 @@ from contextvars import ContextVar
 from typing import Any
 
 from opentelemetry import trace
-from opentelemetry.trace import Span, StatusCode
+from opentelemetry.trace import Span, StatusCode, TracerProvider
 
 logger = logging.getLogger(__name__)
 _tracer = trace.get_tracer("omni_ingest")
 _TAGS: ContextVar[dict[str, str] | None] = ContextVar("_TAGS", default=None)
+
+
+def set_tracer_provider(provider: TracerProvider) -> None:
+    """Send OmniIngest spans to the host app's provider instead of the global one.
+
+    A host that gives Langfuse its own provider calls this once at startup, so that step spans and the
+    model calls under them reach the same place.
+    """
+    global _tracer
+    _tracer = trace.get_tracer("omni_ingest", tracer_provider=provider)
 
 
 def session_id(ctx: Any) -> str:

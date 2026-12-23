@@ -1,6 +1,8 @@
 import hashlib
+import io
 import sys
 import types
+import zipfile
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -288,3 +290,96 @@ async def test_ocr_output_is_recorded_only_when_the_host_asks(spans, metadata, r
     assert ("page words" in span.attributes.get("gen_ai.output.messages", "")) is recorded
     assert span.attributes["omni_ingest.input.sha256"] == hashlib.sha256(b"%PDF").hexdigest()
     assert (span.attributes["omni_ingest.input.media_type"], span.attributes["omni_ingest.input.size"]) == ("application/pdf", "4")
+
+
+async def test_host_provider_receives_the_spans_with_nesting(monkeypatch, tmp_path):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(tracing, "_tracer", tracing._tracer)  # restored after the test
+    tracing.set_tracer_provider(provider)
+    config = tmp_path / "p.yaml"
+    config.write_text("pipeline_id: book\nsteps:\n  - agent: transform\n    name: tidy\n    config:\n      value: '.'\n")
+    ctx = IngestionContext(resource=ResolvedResource(uri="a.txt", content=ByteContent.from_bytes(b"hi", "text/plain")), store=NullMetadataStore())
+
+    await create_pipeline_from_config(config).run(ctx)
+
+    step, run = exporter.get_finished_spans()
+    assert (step.name, run.name) == ("tidy", "book")
+    assert step.parent.span_id == run.context.span_id
+
+
+async def _run_ocr(engine, metadata):
+    item = KnowledgeItem(content=ByteContent.from_bytes(b"%PDF", "application/pdf"), tenant_id=uuid4(), source_uri="a.pdf", metadata={"page": 2})
+    item.content.metadata["page"] = 2
+    ctx = IngestionContext(resource=ResolvedResource(uri="a.pdf", content=item.content), items=[item], metadata=metadata)
+    ctx.ocr_factory = default_factory()
+    await OcrAgent(engine=engine).run(ctx)
+    return await item.content.decode(ctx)
+
+
+def _assert_ocr_span(spans, provider, recorded):
+    [span] = spans.get_finished_spans()
+    assert span.attributes["gen_ai.provider.name"] == provider
+    assert span.attributes["omni_ingest.page"] == "2"
+    assert span.attributes["omni_ingest.input.sha256"] == hashlib.sha256(b"%PDF").hexdigest()
+    assert ("page words" in span.attributes.get("gen_ai.output.messages", "")) is recorded
+
+
+@pytest.mark.parametrize("metadata, recorded", [({}, False), ({"trace_ocr_output": True}, True)])
+async def test_sarvam_ocr_span(spans, metadata, recorded):
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("upload/upload.md", "page words")
+
+    class DocAi:
+        def digitise(self, **_):
+            return SimpleNamespace(job_id="j")
+
+        def get_status(self, **_):
+            return SimpleNamespace(status="completed", usage=SimpleNamespace(pages_processed=1, pages_total=1))
+
+        def get_download_url(self, **_):
+            return SimpleNamespace(url="https://example.com/out.zip", headers={})
+
+    async def download(*_, **__):
+        yield SimpleNamespace(content=ByteContent.from_bytes(archive.getvalue(), "application/zip"))
+
+    with patch("omni_ingest.port.ocr.SarvamAI", lambda: SimpleNamespace(doc_ai=DocAi())), patch("omni_ingest.port.ocr.read_resources", download):
+        text = await _run_ocr("sarvam", metadata)
+
+    assert text == "page words"
+    _assert_ocr_span(spans, "sarvam", recorded)
+
+
+@pytest.mark.parametrize("metadata, recorded", [({}, False), ({"trace_ocr_output": True}, True)])
+async def test_azure_di_ocr_span(spans, metadata, recorded):
+    class Poller:
+        details = {"operation_id": "op"}
+
+        async def result(self):
+            return SimpleNamespace(content="page words", figures=[])
+
+    class Client:
+        def __init__(self, **_):
+            pass
+
+        async def begin_analyze_document(self, *_, **__):
+            return Poller()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+    with patch("omni_ingest.port.ocr.settings") as s, patch("omni_ingest.port.ocr.DocumentIntelligenceClient", Client):
+        s.documentintelligence_endpoint, s.documentintelligence_api_key = "https://example.com/", SecretStr("k")
+        text = await _run_ocr("azure_di", metadata)
+
+    assert text == "page words"
+    _assert_ocr_span(spans, "azure_di", recorded)
