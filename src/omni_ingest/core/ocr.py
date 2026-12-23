@@ -53,8 +53,6 @@ class OcrBuilderParams:
     image_min_size: int | None = None
     extract_header_footer: bool = False
     deduplicate: bool = False
-    pages: dict[int, int] = field(default_factory=dict)
-    """Page number by ``id()`` of the input content, for trace tags"""
 
 
 T = TypeVar("T", bound=ByteContent)

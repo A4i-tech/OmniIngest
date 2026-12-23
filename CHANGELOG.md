@@ -2,13 +2,6 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
-
-### Added
-
-- Optional `name` on a pipeline step. It replaces the agent name in the `step` trace tag, so that several `extract` steps can be told apart.
-- OpenTelemetry spans, tagged with the page, for Mistral, Sarvam and Azure Document Intelligence OCR calls. See "Tracing with Langfuse" in `docs/advanced.md`.
-
 ## [2.0.2] - 2026-12-18
 
 ### Added

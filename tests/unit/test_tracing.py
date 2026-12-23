@@ -146,6 +146,8 @@ async def test_mistral_ocr_emits_one_span_per_page(spans, engine):
             return None
 
     items = [KnowledgeItem(content=ByteContent.from_bytes(b"%PDF", "application/pdf"), tenant_id=uuid4(), source_uri="a.pdf", metadata={"page": n}) for n in (1, 2)]
+    for item in items:
+        item.content.metadata["page"] = item.metadata["page"]
     ctx = IngestionContext(resource=ResolvedResource(uri="a.pdf", content=items[0].content), items=items)
     ctx.ocr_factory = default_factory()
     with patch("omni_ingest.port.ocr.settings") as s, patch("omni_ingest.port.ocr.Mistral", Client), patch("omni_ingest.port.ocr.MistralAzure", Client):
@@ -162,7 +164,7 @@ async def test_step_name_replaces_agent_name_in_trace_tag(tmp_path, monkeypatch)
 
     @contextmanager
     def record(session_id=None, **attrs):
-        seen.append(attrs["step"])
+        seen.append((attrs["step_type"], attrs["step_name"]))
         yield
 
     monkeypatch.setattr("omni_ingest.core.pipeline.trace_scope", record)
@@ -173,4 +175,4 @@ async def test_step_name_replaces_agent_name_in_trace_tag(tmp_path, monkeypatch)
     async for _ in runner._run(ctx, 0):
         pass
 
-    assert seen == ["decide", "text"]
+    assert seen == [("text", "decide"), ("text", "text")]

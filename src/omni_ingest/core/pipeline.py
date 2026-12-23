@@ -290,7 +290,7 @@ class PipelineRunner:
     async def _run_step(self, ctx: IngestionContext[ResolvedResource], step_name: str, step: Step, validation: list[ValidationCheck]) -> StepResult:
         token = _CURRENT_STEP.set((step_name, step))
         try:
-            with trace_scope(session_id=session_id(ctx), step=self.step_names.get(id(step), step_name)):
+            with trace_scope(session_id=session_id(ctx), step_type=step_name, step_name=self.step_names.get(id(step), step_name)):
                 if skipped := self._validate(ctx, validation, {"condition"})[0]:
                     return skipped.model_copy(update={"status": StepStatus.SKIPPED})
                 failed, stop_validation = self._validate(ctx, validation, {"before", "plain"})

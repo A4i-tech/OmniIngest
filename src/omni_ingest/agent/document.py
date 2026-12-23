@@ -182,7 +182,6 @@ class OcrAgent(BaseModel, Step):
             ctx=ctx, format=self.format, concurrency=self.concurrency, src_lang=self.src_lang, dst_lang=self.dst_lang,
             extract_images=self.extract_images, image_min_size=self.image_min_size,
             extract_header_footer=self.extract_header_footer, deduplicate=self.deduplicate,
-            pages={id(item.content): item.metadata["page"] for item in items if item.metadata.get("page") is not None},
         ))
 
         item_by_content_id = {id(item.content): item for item in items}

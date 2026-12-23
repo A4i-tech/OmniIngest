@@ -59,7 +59,7 @@ def llm_ocr_builder(params: OcrBuilderParams) -> Ocr:
         async with sem:
             content_type = await item.content_type(params.ctx)
             data = await item.read(params.ctx)
-            with trace_scope(page=params.pages.get(id(item))):
+            with trace_scope(page=item.metadata.get("page")):
                 result = await agent.run(instructions=instructions, user_prompt=(BinaryContent(data=data, media_type=content_type),))
             return item, ByteContent.from_bytes(result.output.encode("utf-8"), params.format.mime_type)
 
@@ -89,7 +89,7 @@ def sarvam_ocr_builder(params: OcrBuilderParams) -> Ocr:
     async def one(client: SarvamAI, item: ByteContent, sem: asyncio.Semaphore):
         async with sem:
             data = await item.read(params.ctx)
-            with model_span("ocr", "sarvam", page=params.pages.get(id(item))):
+            with model_span("ocr", "sarvam", page=item.metadata.get("page")):
                 job = client.doc_ai.digitise(file=[data], output_format=output_format, **({"language": params.src_lang} if params.src_lang is not None else {}))
                 while True:
                     st = client.doc_ai.get_status(job_id=job.job_id)
@@ -164,7 +164,7 @@ def azure_di_ocr_builder(params: OcrBuilderParams) -> Ocr:
     async def one(client: DocumentIntelligenceClient, item: ByteContent, sem: asyncio.Semaphore):
         async with sem:
             data = await item.read(params.ctx)
-            with model_span("ocr", "azure_di", "prebuilt-layout", page=params.pages.get(id(item))):
+            with model_span("ocr", "azure_di", "prebuilt-layout", page=item.metadata.get("page")):
                 poller = await client.begin_analyze_document(
                     "prebuilt-layout",
                     AnalyzeDocumentRequest(bytes_source=data),
@@ -247,7 +247,7 @@ def _mistral_builder(params: OcrBuilderParams, *, models, utils, make_client, pr
             content_type = await item.content_type(params.ctx)
             uri = f"data:{content_type};base64,{base64.b64encode(await item.read(params.ctx)).decode()}"
             document = models.ImageURLChunk(image_url=uri) if content_type.startswith("image/") else models.DocumentURLChunk(document_url=uri)
-            with model_span("ocr", provider, settings.mistral_ocr_model, page=params.pages.get(id(item))):
+            with model_span("ocr", provider, settings.mistral_ocr_model, page=item.metadata.get("page")):
                 result = await client.ocr.process_async(model=settings.mistral_ocr_model, document=document, **options)
         if not result.pages:
             raise RuntimeError("Mistral Document AI returned no pages, cannot silently produce empty OCR output")
