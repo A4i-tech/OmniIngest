@@ -9,14 +9,10 @@ from urllib.parse import ParseResult, parse_qs, quote
 
 from pypdf import PdfReader, PdfWriter
 
-from .model import ByteContent, KnowledgeItem, ResolvedResource
+from .model import KnowledgeItem, ResolvedResource
 
 if TYPE_CHECKING:
     from .pipeline import IngestionContext
-
-
-def markdown_content(page: KnowledgeItem, text: str) -> ByteContent:
-    return ByteContent.from_bytes(text.encode(page.content.encoding), content_type="text/markdown", content_encoding=page.content.encoding)
 
 
 def page_items(ctx: IngestionContext[ResolvedResource]) -> list[KnowledgeItem]:
@@ -28,13 +24,6 @@ def page_items(ctx: IngestionContext[ResolvedResource]) -> list[KnowledgeItem]:
             raise RuntimeError(f"Item {item.id} has no page number. Page steps need page items.")
         pages.append(item)
     return pages
-
-
-async def page_text(ctx: IngestionContext[ResolvedResource], page: KnowledgeItem) -> str:
-    try:
-        return await page.content.decode(ctx)
-    except ValueError as e:
-        raise ValueError(f"Page {page.metadata['page']} ({page.id}): {e}") from e
 
 
 def resource_pages_uri(pages: list[int]) -> str:

@@ -22,6 +22,8 @@ This release is 3.0.0. It removes `page_image`, `box_of`, `after_of`, `drop_text
 
 - `aggregate_review_feedback` merges the `flags` of each remediation block and of each `accessibility` result into `review_needed` and `review_reason`. A flag is `{code, reason, step}`. Any step, or a jq `transform`, can add one.
 
+- `KnowledgeItem.text(ctx)` decodes an item's text and names the page and id when it is not text. `ByteContent.from_text(text, content_type, content_encoding)` builds text content.
+
 ### Changed
 
 - `decode_codes` writes a paragraph that holds a Markdown link `[caption or address](address)` for a figure that is only QR codes, where it used to write the bare address. A consumer that reads `remediation.blocks[].text` as a URL must read the link.
@@ -38,7 +40,7 @@ This release is 3.0.0. It removes `page_image`, `box_of`, `after_of`, `drop_text
 - `drop_text_figures`. Use `clean_figures`, and list the kinds that hold only printed words under `drop_kinds`. Nothing is dropped by kind unless `drop_kinds` is set.
 - `place_table_figures` and `place_figures`. Use `place_by_layout`.
 - The built-in `ISBN: ` label for an EAN13 code in `decode_codes`. Add it under `labels`.
-- `core.content.image_marker` and `replace_marker`, which moved to `omni_ingest.port.ocr`.
+- `core.content.image_marker` and `replace_marker`, which moved to `omni_ingest.port.ocr`, and `core.content.page_text` and `markdown_content`, which are now `KnowledgeItem.text` and `ByteContent.from_text`.
 - Box grouping (`box_of`) and moving a figure with `after_of` in `build_page`. `place_by_layout` places figures from the page geometry.
 - The `page_image` step, released in 2.0.2. Set `keep_source: true` on `ocr` instead, and use `attach: source` where the model needs the page.
 

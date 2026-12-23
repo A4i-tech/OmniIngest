@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
-from ..core.content import page_items, page_text
+from ..core.content import page_items
 from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..port.ocr import IMAGE_MARKER
 
@@ -93,7 +93,7 @@ class ParsePageAgent(BaseModel, Step):
             groups = []
             indents = []
             fresh = True
-            for raw in (await page_text(ctx, item)).expandtabs(4).splitlines():
+            for raw in (await item.text(ctx)).expandtabs(4).splitlines():
                 line = raw.strip()
                 if not line:
                     fresh = True
@@ -162,7 +162,7 @@ class BuildPageAgent(BaseModel, Step):
         ctx.progress(0, len(pages), "building pages")
         for done, item in enumerate(pages, 1):
             page = item.metadata["page"]
-            text = await page_text(ctx, item)
+            text = await item.text(ctx)
             recovered: set[str] = set(item.metadata.get("recovered_figures") or [])
             list_labels = {entry["id"]: entry["label"] for entry in item.metadata.get("list_labels") or []}
             source = " ".join(text.split())

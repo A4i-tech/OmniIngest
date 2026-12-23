@@ -21,8 +21,8 @@ if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
 from ..core.config import settings
-from ..core.content import markdown_content, page_items, page_text
-from ..core.model import KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
+from ..core.content import page_items
+from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import OcrBuilderParams, OcrOutputFormat
 from ..pdf import PDFIUM, Pdf, Rect, area, intersect
 from ..port.ocr import image_marker, replace_marker
@@ -131,7 +131,7 @@ class RecoverFiguresAgent(BaseModel, Step):
                 figure = figure_item(page, page.metadata["page"], box, png)
                 added.append(figure)
                 recovered.append(str(figure.id))
-            content = markdown_content(page, "\n\n".join([await page_text(ctx, page), *map(image_marker, recovered)])) if recovered else None
+            content = ByteContent.from_text("\n\n".join([await page.text(ctx), *map(image_marker, recovered)]), "text/markdown", page.content.encoding) if recovered else None
             updates.append((page, content, recovered))
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
         for page, content, recovered in updates:
@@ -328,7 +328,7 @@ class CleanFiguresAgent(BaseModel, Step):
             for _, item in remaining:
                 yield item.content
 
-        page_words = {page.id: set(_words(await page_text(ctx, page))) for page in pages}
+        page_words = {page.id: set(_words(await page.text(ctx))) for page in pages}
         converted = {}
         read = set()
         ctx.progress(0, len(remaining), "reading figures")
@@ -351,7 +351,7 @@ class CleanFiguresAgent(BaseModel, Step):
         for page in pages:
             records = [{"id": str(figure_id), "reason": reason} for figure_id, (owner, reason) in dropped.items() if owner is page]
             recovered = [figure_id for figure_id in page.metadata["recovered_figures"] if figure_id not in {str(i) for i in dropped}] if "recovered_figures" in page.metadata else None
-            original = await page_text(ctx, page)
+            original = await page.text(ctx)
             text = original
             converted_texts = []
             for figure_id, (figure, crop_text) in converted.items():
@@ -366,7 +366,7 @@ class CleanFiguresAgent(BaseModel, Step):
                 converted_texts.append(crop_text)
             for figure_id in dropped:
                 text = replace_marker(text, figure_id)
-            plans.append((page, records, recovered, converted_texts, markdown_content(page, text) if text != original else None))
+            plans.append((page, records, recovered, converted_texts, ByteContent.from_text(text, "text/markdown", page.content.encoding) if text != original else None))
         for page, records, recovered, converted_texts, content in plans:
             page.metadata["dropped_figures"] = records
             if recovered is not None:
@@ -468,10 +468,10 @@ class DecodeCodesAgent(BaseModel, Step):
                 alt_texts.append((item, {"alt_text": "", "flags": [{"code": "qr_unreadable", "reason": "QR code could not be read", "step": "decode_codes"}]}))
         contents = {}
         for page_id, figure_ids in stripped.items():
-            text = await page_text(ctx, pages[page_id])
+            text = await pages[page_id].text(ctx)
             for figure_id in figure_ids:
                 text = replace_marker(text, figure_id)
-            contents[page_id] = markdown_content(pages[page_id], text)
+            contents[page_id] = ByteContent.from_text(text, "text/markdown", pages[page_id].content.encoding)
         for page_id, blocks in blocks_of.items():
             pages[page_id].metadata["remediation"]["blocks"] = blocks
         for page_id, content in contents.items():
