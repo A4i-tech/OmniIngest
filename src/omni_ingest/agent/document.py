@@ -209,6 +209,8 @@ class OcrAgent(BaseModel, Step):
                 page = original.metadata.get("page")
                 if page is None:
                     page = figure.content.metadata.get("page")
+                else:
+                    figure.content.metadata["page"] = page  # engines number pages within the chunk they read
                 extracted.append(KnowledgeItem(
                     id=figure.id,
                     content=figure.content,

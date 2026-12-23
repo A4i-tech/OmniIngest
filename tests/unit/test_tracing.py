@@ -176,3 +176,31 @@ async def test_step_name_replaces_agent_name_in_trace_tag(tmp_path, monkeypatch)
         pass
 
     assert seen == [("text", "decide"), ("text", "text")]
+
+
+async def test_figure_content_keeps_the_document_page_for_later_ocr_tags():
+    image = SimpleNamespace(id="img-0", image_base64="data:image/png;base64,aGk=", top_left_x=0, top_left_y=0, bottom_right_x=1, bottom_right_y=1)
+    page = SimpleNamespace(markdown="![img-0](img-0)", images=[image], index=0, header=None, footer=None, dimensions=None)
+
+    class Client:
+        def __init__(self, **_):
+            self.ocr = SimpleNamespace(process_async=self.process)
+
+        async def process(self, **_):
+            return SimpleNamespace(pages=[page])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+    item = KnowledgeItem(content=ByteContent.from_bytes(b"%PDF", "application/pdf"), tenant_id=uuid4(), source_uri="a.pdf", metadata={"page": 7})
+    ctx = IngestionContext(resource=ResolvedResource(uri="a.pdf", content=item.content), items=[item])
+    ctx.ocr_factory = default_factory()
+    with patch("omni_ingest.port.ocr.settings") as s, patch("omni_ingest.port.ocr.Mistral", Client):
+        s.mistral_ocr_api_key, s.mistral_ocr_model = SecretStr("k"), "m"
+        await OcrAgent(engine="mistral", extract_images=True).run(ctx)
+
+    [figure] = [i for i in ctx.items if i.metadata.get("kind") == "image"]
+    assert figure.content.metadata["page"] == 7
