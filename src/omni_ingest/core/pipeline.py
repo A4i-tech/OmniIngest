@@ -21,6 +21,7 @@ import yaml
 from fastmcp import Client
 from fastmcp.mcp_config import MCPConfig
 from jsonschema import ValidationError, validate
+from opentelemetry.trace import StatusCode
 from pydantic import PositiveInt, validate_call
 from pydantic_ai import AbstractToolset
 from pydantic_ai.embeddings import Embedder
@@ -33,12 +34,12 @@ from ..parser import read_resources
 from ..port.content import default_content_resolver
 from ..port.ocr import default_factory as default_ocr_factory
 from ..port.speech import default_stt_factory, default_tts_factory
-from .model import KnowledgeItem, PipelineCheckpoint, PipelineConfig, ResolvedResource, Resource, Step, StepConfig, StepResult, StepStatus, ValidationCheck, ValidationMode
+from .model import AgentMixin, KnowledgeItem, PipelineCheckpoint, PipelineConfig, ResolvedResource, Resource, Step, StepConfig, StepResult, StepStatus, ValidationCheck, ValidationMode
 from .ocr import OcrFactory
 from .output import Output, OutputResult
 from .protocol import ContentResolver, MetadataStore, VectorStore
 from .speech import SttFactory, TTSFactory
-from .tracing import session_id, trace_scope
+from .tracing import otel_span, session_id, trace_scope
 
 DEFAULT_MAX_CONCURRENT_RESOURCES = 8
 PIPELINE_RUNNERS: dict[UUID, PipelineRunner] = {}
@@ -288,22 +289,30 @@ class PipelineRunner:
 
     async def _run_step(self, ctx: IngestionContext[ResolvedResource], step_name: str, step: Step, validation: list[ValidationCheck]) -> StepResult:
         token = _CURRENT_STEP.set((step_name, step))
+        name = step.name if isinstance(step, AgentMixin) else None
+        tag, label = name or step_name, name or self.step_descriptions.get(id(step)) or step_name
         try:
-            with trace_scope(session_id=session_id(ctx), step=step_name):
-                if skipped := self._validate(ctx, validation, {"condition"})[0]:
-                    return skipped.model_copy(update={"status": StepStatus.SKIPPED})
-                failed, stop_validation = self._validate(ctx, validation, {"before", "plain"})
-                if failed:
-                    return failed
-                result = await step.run(ctx)
-                if result.status == StepStatus.SUCCESS and not stop_validation and (failed := self._validate(ctx, validation, {"after"}, result)[0]):
-                    return failed
+            with trace_scope(session_id=session_id(ctx), step=tag), otel_span(label, "invoke_workflow") as span:
+                result = await self._execute_step(ctx, step, validation)
+                if result.status == StepStatus.FAILURE:
+                    span.set_status(StatusCode.ERROR)
                 return result
         except Exception as e:
             traceback.print_exception(e)
             return StepResult(status=StepStatus.FAILURE, error=str(e))
         finally:
             _CURRENT_STEP.reset(token)
+
+    async def _execute_step(self, ctx: IngestionContext[ResolvedResource], step: Step, validation: list[ValidationCheck]) -> StepResult:
+        if skipped := self._validate(ctx, validation, {"condition"})[0]:
+            return skipped.model_copy(update={"status": StepStatus.SKIPPED})
+        failed, stop_validation = self._validate(ctx, validation, {"before", "plain"})
+        if failed:
+            return failed
+        result = await step.run(ctx)
+        if result.status == StepStatus.SUCCESS and not stop_validation and (failed := self._validate(ctx, validation, {"after"}, result)[0]):
+            return failed
+        return result
 
     def _validate(self, ctx: IngestionContext[ResolvedResource], validation: list[ValidationCheck], modes: set[ValidationMode], result: StepResult | None = None) -> tuple[StepResult | None, bool]:
         doc: dict[str, Any] = {
