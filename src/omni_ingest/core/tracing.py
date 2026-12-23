@@ -1,13 +1,15 @@
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from typing import Any
 
 from opentelemetry import trace
-from opentelemetry.trace import Span
+from opentelemetry.trace import Span, StatusCode
 
 logger = logging.getLogger(__name__)
 _tracer = trace.get_tracer("omni_ingest")
+_TAGS: ContextVar[dict[str, str] | None] = ContextVar("_TAGS", default=None)
 
 
 def session_id(ctx: Any) -> str:
@@ -30,14 +32,29 @@ def trace_scope(session_id: str | None = None, trace_name: str | None = None, **
     except Exception:
         logger.warning("Langfuse tracing failed to start. Step runs without tags.", exc_info=True)
         scope = None
+    # The same values as plain attributes on OmniIngest spans, for hosts that do not use Langfuse.
+    tags = {f"omni_ingest.{k}": v for k, v in metadata.items()} | ({"session.id": session_id} if session_id else {})
+    token = _TAGS.set((_TAGS.get() or {}) | tags)
     try:
         yield
     finally:
+        _TAGS.reset(token)
         if scope is not None:
             try:
                 scope.__exit__(None, None, None)
             except Exception:
                 logger.warning("Langfuse tracing failed to close. Run continues.", exc_info=True)
+
+
+@contextmanager
+def _span(name: str, attributes: dict[str, str]) -> Iterator[Span]:
+    """Start a span that marks errors by type only. Error messages can quote the document."""
+    with _tracer.start_as_current_span(name, attributes=(_TAGS.get() or {}) | attributes, record_exception=False, set_status_on_exception=False) as span:
+        try:
+            yield span
+        except Exception as e:
+            span.set_status(StatusCode.ERROR, type(e).__name__)
+            raise
 
 
 @contextmanager
@@ -51,7 +68,7 @@ def model_span(operation: str, provider: str, model: str | None = None, page: An
     if model:
         attributes["gen_ai.request.model"] = model
     with trace_scope(page=page) if page is not None else nullcontext():
-        with _tracer.start_as_current_span(f"{operation} {model or provider}", attributes=attributes):
+        with _span(f"{operation} {model or provider}", attributes):
             yield
 
 
@@ -59,5 +76,5 @@ def model_span(operation: str, provider: str, model: str | None = None, page: An
 def group_span(name: str) -> Iterator[Span]:
     """Parent span for a pipeline run or a step, so that their model calls form one trace."""
     # Langfuse exports third-party spans only when they have gen_ai attributes.
-    with _tracer.start_as_current_span(name, attributes={"gen_ai.operation.name": "invoke_workflow"}) as span:
+    with _span(name, {"gen_ai.operation.name": "invoke_workflow"}) as span:
         yield span

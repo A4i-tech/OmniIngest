@@ -224,6 +224,7 @@ async def test_run_and_step_spans_form_one_tree(spans, tmp_path, expression, sta
     assert step.parent.span_id == run.context.span_id
     assert step.attributes["gen_ai.operation.name"] == "invoke_workflow"
     assert (step.status.status_code.name, run.status.status_code.name) == (status, status)
+    assert not any(span.events or "boom" in (span.status.description or "") for span in (step, run))
 
 
 @pytest.mark.parametrize("metadata, name", [({}, "book"), ({"trace_session": "job-1"}, "book job-1"), ({"trace_session": "job-1", "trace_name": "Class 6 Science"}, "Class 6 Science")])
@@ -235,3 +236,24 @@ async def test_host_app_can_name_the_trace(spans, tmp_path, metadata, name):
     await create_pipeline_from_config(config).run(ctx)
 
     assert spans.get_finished_spans()[-1].name == name
+
+
+def test_failed_model_span_keeps_the_error_message_out_of_the_trace(spans):
+    with pytest.raises(RuntimeError), tracing.model_span("ocr", "mistral"):
+        raise RuntimeError("text of page 3")
+
+    [span] = spans.get_finished_spans()
+    assert (span.status.status_code.name, span.status.description, span.events) == ("ERROR", "RuntimeError", ())
+
+
+def test_spans_carry_plain_attributes_without_langfuse(spans, monkeypatch):
+    monkeypatch.setitem(sys.modules, "langfuse", None)
+    with tracing.trace_scope(session_id="job-1", step_type="ocr", step_name="read"):
+        with tracing.model_span("ocr", "mistral", page=3):
+            pass
+        with tracing.group_span("after"):
+            pass
+
+    call, after = spans.get_finished_spans()
+    assert {k: v for k, v in call.attributes.items() if not k.startswith(("gen_ai", "langfuse"))} == {"session.id": "job-1", "omni_ingest.step_type": "ocr", "omni_ingest.step_name": "read", "omni_ingest.page": "3"}
+    assert "omni_ingest.page" not in after.attributes

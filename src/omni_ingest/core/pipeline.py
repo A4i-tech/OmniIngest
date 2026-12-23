@@ -223,7 +223,7 @@ class PipelineRunner:
                     if isinstance(e, event.PipelineStepEndEvent):
                         result.append(e.step_result)
                         if e.step_result.status == StepStatus.FAILURE:
-                            span.set_status(StatusCode.ERROR, e.step_result.error)
+                            span.set_status(StatusCode.ERROR)
             success = all(r.status != StepStatus.FAILURE for r in result)
             if success:
                 await ctx.store.set_pipeline_checkpoint(ctx.run_id, None)
@@ -305,7 +305,7 @@ class PipelineRunner:
             with trace_scope(session_id=session_id(ctx), step_type=step_name, step_name=name), group_span(name) as span:
                 result = await self._run_validated_step(ctx, step, validation)
                 if result.status == StepStatus.FAILURE:
-                    span.set_status(StatusCode.ERROR, result.error)
+                    span.set_status(StatusCode.ERROR)
                 return result
         except Exception as e:
             traceback.print_exception(e)
