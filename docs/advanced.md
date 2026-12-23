@@ -430,7 +430,7 @@ Markdown output converts WebP images and CMYK JPEG images to PNG. If the convers
 
 All pdfium work runs on one thread. pdfium is not thread-safe, even across documents. The `workers` setting limits how many jobs wait in the queue. It does not run pdfium work in parallel.
 
-`drop_text_figures` and `decode_codes` read QR codes and barcodes. They need the `codes` extra: `pip install omni-ingest[codes]`.
+`clean_figures` and `decode_codes` read QR codes and barcodes. They need the `codes` extra: `pip install omni-ingest[codes]`.
 
 ## Braille (BRF)
 

@@ -6,7 +6,8 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 from pydantic_ai import Agent, BinaryContent, capture_run_messages
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 
 from omni_ingest.agent.enrichment import ExtractAgent, PromptAgent, TransformAgent
@@ -229,6 +230,43 @@ async def test_extract_agent_binary_input_uses_selected_item(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_extract_agent_attach_source_sends_the_content_the_item_had_before_ocr(monkeypatch):
+    agent = ExtractAgent(
+        foreach=".items[]",
+        input="[.id]",
+        attach="source",
+        path=".metadata.decision",
+        prompt="Decide.",
+        schema={"type": "object", "properties": {"keep": {"type": "boolean"}}, "required": ["keep"]},
+    )
+    ctx = create_ctx()
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"# ocr text", content_type="text/markdown"), metadata={"page": 1})
+    page.original_content = ByteContent.from_bytes(b"\xffpage 1", content_type="application/pdf")
+    ctx.items = [page]
+    use_test_model(agent, {"keep": True}, monkeypatch)
+
+    with capture_run_messages() as messages:
+        await agent.run(ctx)
+
+    content = messages[0].parts[0].content
+    assert isinstance(content[1], BinaryContent)
+    assert content[1].data == b"\xffpage 1"
+    assert page.metadata["decision"] == {"keep": True}
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_attach_source_names_an_item_without_a_source(monkeypatch):
+    agent = ExtractAgent(foreach=".items[]", input="[.id]", attach="source", path=".metadata.decision", prompt="Decide.", schema={"type": "string"})
+    ctx = create_ctx()
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"# ocr text", content_type="text/markdown"), metadata={"page": 1})
+    ctx.items = [page]
+    use_test_model(agent, "x", monkeypatch)
+
+    with pytest.raises(ValueError, match=rf"{page.id} on page 1 has no source"):
+        await agent.run(ctx)
+
+
+@pytest.mark.asyncio
 async def test_extract_agent_buffered_mode_registers_item_reader(monkeypatch):
     agent = ExtractAgent(
         foreach=".",
@@ -264,7 +302,7 @@ async def test_concurrent_extract_agents_merge_metadata(monkeypatch):
     ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"), metadata={"existing": "keep"})]
     agents = [ExtractAgent(path=f".metadata.generated.{key}", prompt=key, schema={"type": "string"}) for key in ("first", "second")]
 
-    async def extract(agent, _ctx, item_doc, _item_by_id, _sem, _advance):
+    async def extract(agent, _ctx, _index, item_doc, _item_by_id, _sem, _advance, _errors):
         await asyncio.sleep(0.01 if agent.path.endswith("first") else 0)
         return item_doc, agent.prompt
 
@@ -280,7 +318,7 @@ async def test_concurrent_extract_agents_merge_root_metadata(monkeypatch):
     ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"))]
     agents = [ExtractAgent(foreach=".", path=f".metadata.{key}", prompt=key, schema={"type": "string"}) for key in ("first", "second")]
 
-    async def extract(agent, _ctx, item_doc, _item_by_id, _sem, _advance):
+    async def extract(agent, _ctx, _index, item_doc, _item_by_id, _sem, _advance, _errors):
         await asyncio.sleep(0.01 if agent.path.endswith("first") else 0)
         return item_doc, agent.prompt
 
@@ -333,6 +371,20 @@ async def test_transform_agent_emits_items():
     assert result.status == StepStatus.SUCCESS
     assert len(ctx.items) == 1
     assert await ctx.items[0].content.decode(ctx) == "HELLO"
+
+
+@pytest.mark.asyncio
+async def test_transform_agent_keeps_the_source_of_an_item_it_rewrites():
+    agent = TransformAgent(value=".items |= map(. + {text: (.text | ascii_upcase)})", update=["items"])
+    ctx = create_ctx()
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"hello", content_type="text/plain"))
+    page.original_content = ByteContent.from_bytes(b"%PDF page", content_type="application/pdf")
+    ctx.items = [page]
+
+    await agent.run(ctx)
+
+    assert await ctx.items[0].content.decode(ctx) == "HELLO"
+    assert await ctx.items[0].original_content.read(ctx) == b"%PDF page"
 
 
 @pytest.mark.asyncio
@@ -427,3 +479,74 @@ async def test_transform_agent_skips_when_items_update_is_empty():
     result = await agent.run(ctx)
 
     assert result.status == StepStatus.SKIPPED
+
+
+def failing_agent(monkeypatch, agent: ExtractAgent, exc: Exception) -> None:
+    def fail(*_args, **_kwargs):
+        raise exc
+
+    model = FunctionModel(fail, profile={"supports_json_schema_output": True})
+    monkeypatch.setattr(agent, "_agent", lambda _ctx, **kwargs: Agent(model, **kwargs))
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_on_error_writes_fallback_and_records_the_failure(monkeypatch):
+    agent = ExtractAgent(foreach=".items[]", input=".text", path=".metadata.kind", prompt="p", schema={"type": "string"}, on_error='{kind: "picture", why: .error.status}')
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"), metadata={"page": 3})]
+    failing_agent(monkeypatch, agent, ModelHTTPError(400, "gpt", {"code": "content_policy_violation"}))
+
+    result = await agent.run(ctx)
+
+    assert result.status == StepStatus.SUCCESS
+    assert ctx.items[0].metadata["kind"] == {"kind": "picture", "why": 400}
+    assert ctx.metadata["step_errors"][0]["page"] == 3
+    assert ctx.metadata["step_errors"][0]["status"] == 400
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_without_on_error_still_raises(monkeypatch):
+    agent = ExtractAgent(foreach=".items[]", input=".text", path=".metadata.kind", prompt="p", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"))]
+    failing_agent(monkeypatch, agent, ModelHTTPError(400, "gpt", {}))
+
+    with pytest.raises(ModelHTTPError):
+        await agent.run(ctx)
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_on_error_does_not_hide_auth_failures(monkeypatch):
+    agent = ExtractAgent(foreach=".items[]", input=".text", path=".metadata.kind", prompt="p", schema={"type": "string"}, on_error="null")
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"))]
+    failing_agent(monkeypatch, agent, ModelHTTPError(401, "gpt", {}))
+
+    with pytest.raises(ModelHTTPError):
+        await agent.run(ctx)
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_warns_when_a_foreach_document_names_no_item(monkeypatch, caplog):
+    agent = ExtractAgent(foreach='{id: "unrelated", text: "alpha"}', input=".text", path=".metadata.profile", prompt="Profile.", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"))]
+    use_test_model(agent, "profiled", monkeypatch)
+
+    with caplog.at_level("WARNING"):
+        await agent.run(ctx)
+
+    assert "unrelated" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_does_not_warn_for_a_document_without_an_id(monkeypatch, caplog):
+    agent = ExtractAgent(foreach='{text: "alpha"}', input=".text", path=".metadata.profile", prompt="Profile.", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"))]
+    use_test_model(agent, "profiled", monkeypatch)
+
+    with caplog.at_level("WARNING"):
+        await agent.run(ctx)
+
+    assert caplog.text == ""

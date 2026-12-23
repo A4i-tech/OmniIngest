@@ -61,6 +61,10 @@ class ByteContent(BaseModel):
         return ByteContent(data=content, encoding=content_encoding, metadata={"content_type": content_type})
 
     @staticmethod
+    def from_text(text: str, content_type: str = "text/plain", content_encoding: str = "utf-8") -> ByteContent:
+        return ByteContent.from_bytes(text.encode(content_encoding), content_type=content_type, content_encoding=content_encoding)
+
+    @staticmethod
     def from_uri(uri: str, content_type: str | None = None, content_encoding: str = "utf-8") -> ByteContent:
         return ByteContent(uri=uri, encoding=content_encoding, metadata={"content_type": content_type})
 
@@ -99,10 +103,18 @@ class KnowledgeItem(BaseModel):
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
     content: ByteContent
+    original_content: ByteContent | None = Field(default=None, description="Content before OCR replaced it, kept when ocr runs with keep_source")
     id: UUID = Field(default_factory=uuid4, description="Unique identifier for the knowledge item")
     tenant_id: UUID | None = Field(default=None, description="Identifier for the associated tenant or organization")
     source_uri: str | None = Field(default=None, description="Origin URI of the raw data")
     metadata: dict[str, Any] = Field(default_factory=dict, alias="metadata_", description="Arbitrary key-value pairs for additional contextual information")
+
+    async def text(self, ctx: IngestionContext[ResolvedResource]) -> str:
+        try:
+            return await self.content.decode(ctx)
+        except ValueError as e:
+            owner = f"Page {self.metadata['page']}" if "page" in self.metadata else "Item"
+            raise ValueError(f"{owner} ({self.id}): {e}") from e
 
 
 class Tenant(SQLModel, table=True):
