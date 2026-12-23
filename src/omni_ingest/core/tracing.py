@@ -15,13 +15,15 @@ def session_id(ctx: Any) -> str:
 
 
 @contextmanager
-def trace_scope(session_id: str | None = None, **attrs: Any) -> Iterator[None]:
+def trace_scope(session_id: str | None = None, trace_name: str | None = None, **attrs: Any) -> Iterator[None]:
     metadata = {k: str(v) for k, v in attrs.items() if v is not None}
     scope = None
     try:
         from langfuse import propagate_attributes
 
-        scope = propagate_attributes(session_id=session_id, metadata=metadata)
+        # Passed only when set: langfuse before trace_name support rejects the argument.
+        name: dict[str, Any] = {"trace_name": trace_name} if trace_name else {}
+        scope = propagate_attributes(session_id=session_id, metadata=metadata, **name)
         scope.__enter__()
     except ImportError:
         scope = None

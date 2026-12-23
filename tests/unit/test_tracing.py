@@ -110,11 +110,15 @@ def spans(monkeypatch):
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+    from langfuse import Langfuse
+
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
+    client = Langfuse(public_key=f"pk-{uuid4()}", secret_key="sk", base_url="http://127.0.0.1:9", tracer_provider=provider)
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(tracing, "_tracer", provider.get_tracer("omni_ingest"))
-    return exporter
+    yield exporter
+    client.shutdown()
 
 
 def test_model_span_has_gen_ai_attributes_and_tags(spans):
@@ -216,6 +220,18 @@ async def test_run_and_step_spans_form_one_tree(spans, tmp_path, expression, sta
 
     step, run = spans.get_finished_spans()
     assert (run.name, step.name) == ("book", "tidy")
+    assert step.attributes["langfuse.trace.name"] == "book"
     assert step.parent.span_id == run.context.span_id
     assert step.attributes["gen_ai.operation.name"] == "invoke_workflow"
     assert (step.status.status_code.name, run.status.status_code.name) == (status, status)
+
+
+@pytest.mark.parametrize("metadata, name", [({}, "book"), ({"trace_session": "job-1"}, "book job-1"), ({"trace_session": "job-1", "trace_name": "Class 6 Science"}, "Class 6 Science")])
+async def test_host_app_can_name_the_trace(spans, tmp_path, metadata, name):
+    config = tmp_path / "p.yaml"
+    config.write_text("pipeline_id: book\nsteps:\n  - agent: transform\n    config:\n      value: '.'\n")
+    ctx = IngestionContext(resource=ResolvedResource(uri="a.txt", content=ByteContent.from_bytes(b"hi", "text/plain")), store=NullMetadataStore(), metadata=metadata)
+
+    await create_pipeline_from_config(config).run(ctx)
+
+    assert spans.get_finished_spans()[-1].name == name

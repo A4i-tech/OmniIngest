@@ -211,7 +211,9 @@ class PipelineRunner:
         PIPELINE_RUNNERS[ctx.run_id] = self
         try:
             result = []
-            with trace_scope(session_id=session_id(ctx)), group_span(self.pipeline_id or "pipeline") as span:
+            name = ctx.metadata.get("trace_name") or " ".join(filter(None, (self.pipeline_id or "pipeline", ctx.metadata.get("trace_session"))))
+            # The name has its own scope, so that a langfuse too old for it still gets the session.
+            with trace_scope(session_id=session_id(ctx)), trace_scope(trace_name=name), group_span(name) as span:
                 async for e in self._run(ctx, stage):
                     event.publish(e)
                     if isinstance(e, event.PipelineStepEndEvent):

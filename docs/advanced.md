@@ -385,7 +385,7 @@ OmniIngest tags each model call with these values:
 
 Mistral, Sarvam and Azure Document Intelligence OCR calls do not go through pydantic-ai. OmniIngest emits an OpenTelemetry span for each of them on the global tracer provider. The span holds the provider, model, page and duration. It holds no prompt or document content.
 
-OmniIngest also opens a span for each pipeline run and each step, so the calls of one run form one trace. The run span is named by `pipeline_id` and a step span by `step_name`.
+OmniIngest also opens a span for each pipeline run and each step, so the calls of one run form one trace. A step span is named by `step_name`. The trace and its run span are named by `ctx.metadata["trace_name"]`. If the host app does not set it, the name is the `pipeline_id` followed by `trace_session`, when set. A trace name needs a Langfuse version that supports `trace_name`; older versions keep the other tags.
 
 The tags do nothing when Langfuse is not installed. They also do nothing when the host app did not set up Langfuse.
 
