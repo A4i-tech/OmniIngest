@@ -60,14 +60,14 @@ def _figures_of(ctx: IngestionContext[ResolvedResource], page: KnowledgeItem) ->
     return [item for item in ctx.items if item.metadata.get("kind") == "image" and item.metadata.get("parent_id") == str(page.id)]
 
 
-def _recover(data: bytes, figures: list[KnowledgeItem]) -> list[tuple[Rect, bytes]]:
+def _recover(data: bytes, figures: list[KnowledgeItem], covered_share: float) -> list[tuple[Rect, bytes]]:
     with Pdf.open(data) as pdf:
         pdf_page = pdf.page(0)
         covered = [_points(figure, pdf_page.rect[2]) for figure in figures]
         return [
             (box, pdf_page.render_png(box, DPI))
             for box in sorted(visible_regions(pdf_page, pdf_page.image_boxes(), clip=False), key=lambda b: (b[1], b[0]))
-            if not any(area(intersect(box, c)) > COVERED_SHARE * area(box) for c in covered)
+            if not any(area(intersect(box, c)) > covered_share * area(box) for c in covered)
         ]
 
 
@@ -108,13 +108,15 @@ async def _starts_page(ctx: IngestionContext[ResolvedResource], page: KnowledgeI
 
 
 class RecoverFiguresAgent(BaseModel, Step):
+    covered_share: float = Field(default=COVERED_SHARE, description="Share of a PDF image that an OCR figure must cover for the image to count as already returned")
+
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
         added = []
         updates = []
         ctx.progress(0, len(pages), "recovering figures")
         for done, page in enumerate(pages, 1):
-            found = await asyncio.get_running_loop().run_in_executor(PDFIUM, _recover, await page_source(page).read(ctx), _figures_of(ctx, page))
+            found = await asyncio.get_running_loop().run_in_executor(PDFIUM, _recover, await page_source(page).read(ctx), _figures_of(ctx, page), self.covered_share)
             recovered = []
             for box, png in found:
                 figure_id = uuid.uuid4()
@@ -283,6 +285,7 @@ class DropTextFiguresAgent(BaseModel, Step):
     engine: str = Field(default=settings.default_ocr_engine, description="OCR engine name")
     concurrency: PositiveInt = Field(default=4, description="Maximum number of figures OCR'd concurrently")
     min_share: float = Field(default=0.7, description="Minimum share of a paragraph's words already on the page to drop it")
+    covered_share: float = Field(default=COVERED_SHARE, description="Share of a smaller figure that a bigger figure must contain to drop the bigger one")
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
@@ -292,7 +295,7 @@ class DropTextFiguresAgent(BaseModel, Step):
             boxes = {figure.id: _points(figure) for figure in figures}
             for figure in figures:
                 for other in figures:
-                    if area(boxes[other.id]) < area(boxes[figure.id]) and area(intersect(boxes[figure.id], boxes[other.id])) >= COVERED_SHARE * area(boxes[other.id]):
+                    if area(boxes[other.id]) < area(boxes[figure.id]) and area(intersect(boxes[figure.id], boxes[other.id])) >= self.covered_share * area(boxes[other.id]):
                         dropped[figure.id] = (page, "contained a smaller figure")
                         break
 

@@ -4,8 +4,11 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+This release is 3.0.0. It removes `page_image`, `box_of` and `after_of` and changes the output of `decode_codes`.
+
 ### Added
 
+- `covered_share` on `recover_figures` and `drop_text_figures`, the share of a figure that another figure must cover. It was a fixed 0.5.
 - `place_table_figures` puts a figure that sits in a ruled table of the source PDF into that table's cell.
 - `place_figures` puts every other figure after the text block that precedes it on the source page.
 - `extract` has `on_error`, a jq expression that gives the output when the model fails on a document.
@@ -19,6 +22,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - `build_page` sets `remediation.blocks[].markers` from `list_labels`, or from the OCR numbering when there are none, and removes the label from `items` when the OCR left it in the item text.
 - `parse_page` reads a line that starts with a lettered, Roman-numeral or native-script label such as `(a)`, `(iii)` or `b.` as a list item.
 - `build_page` no longer flags a recovered figure with "figure added by a recovery step, check its place". `place_figures` sets `order_note` when it cannot place a figure.
+- `extract` writes the output of a `foreach` document whose `id` matches no item to the pipeline metadata. It has done so since 2.0.2, where 2.0.1 raised `KeyError`, and it is now documented.
 - `recover_figures` and `drop_text_figures` read the page PDF from `item.source`. A page that `ocr` read without `keep_source` fails them with "has no source".
 
 ### Removed

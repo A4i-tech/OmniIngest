@@ -490,7 +490,7 @@ def _pdf_with_images(boxes, width=600, height=800):
     return out.getvalue()
 
 
-async def _recover_figures(boxes, ocr_figure_boxes=(), with_source=True, ocr_extra=None, encoding="utf-8", text="Body text"):
+async def _recover_figures(boxes, ocr_figure_boxes=(), with_source=True, ocr_extra=None, encoding="utf-8", text="Body text", covered_share=None):
     page = KnowledgeItem(content=ByteContent.from_bytes(text.encode(encoding), content_type="text/markdown", content_encoding=encoding), metadata={"page": 1})
     if with_source:
         page.source = ByteContent.from_bytes(_pdf_with_images(boxes), content_type="application/pdf")
@@ -503,7 +503,7 @@ async def _recover_figures(boxes, ocr_figure_boxes=(), with_source=True, ocr_ext
         for box in ocr_figure_boxes
     ]
     ctx = create_ctx([page, *ocr_figures])
-    await RecoverFiguresAgent().run(ctx)
+    await RecoverFiguresAgent(**({"covered_share": covered_share} if covered_share is not None else {})).run(ctx)
     recovered = [item for item in ctx.items if item.metadata.get("source") == "pdf"]
     return page, ctx, recovered
 
@@ -523,6 +523,16 @@ async def test_recover_figures_skips_an_image_the_ocr_already_returned():
 
     assert len(recovered) == 1
     assert [round(v) for v in recovered[0].metadata["bbox"]] == [500, 50, 515, 700]
+
+
+async def test_recover_figures_covered_share_changes_which_images_count_as_returned():
+    boxes = [(100, 100, 300, 250), (500, 50, 515, 700)]
+    ocr = [(200, 200, 600, 500)]
+
+    _, _, default = await _recover_figures(boxes, ocr_figure_boxes=ocr)
+    _, _, never_covered = await _recover_figures(boxes, ocr_figure_boxes=ocr, covered_share=1.0)
+
+    assert (len(default), len(never_covered)) == (1, 2)
 
 
 async def test_recover_figures_leaves_a_page_with_no_images_unchanged():
@@ -551,7 +561,16 @@ def _codes_png(codes):
     return out.getvalue()
 
 
-async def _drop_text_figures(page_text, figures, crop_text, images=None, marker='<image id="{}"/>', mode="text", recovered=(), record=None, encoding="utf-8", with_source=True, min_share=None):
+async def test_drop_text_figures_covered_share_changes_which_figure_counts_as_containing_another():
+    figures = [("box", [0, 0, 300, 300], "pdf", "picture"), ("qr", [250, 250, 350, 350], "pdf", "picture")]
+
+    _, _, default = await _drop_text_figures("Body text", figures, {})
+    _, _, loose = await _drop_text_figures("Body text", figures, {}, covered_share=0.2)
+
+    assert (default, loose) == (["box", "qr"], ["qr"])
+
+
+async def _drop_text_figures(page_text, figures, crop_text, images=None, marker='<image id="{}"/>', mode="text", recovered=(), record=None, encoding="utf-8", with_source=True, min_share=None, covered_share=None):
     page = KnowledgeItem(content=ByteContent.from_bytes(page_text.encode(encoding), content_type="text/markdown", content_encoding=encoding), metadata={"page": 1})
     items = [page]
     by_bytes = {}
@@ -593,7 +612,7 @@ async def _drop_text_figures(page_text, figures, crop_text, images=None, marker=
     ctx.ocr_factory = factory
     if recovered:
         page.metadata["recovered_figures"] = [str(item.id) for item in items[1:] if item.metadata["name"] in recovered]
-    agent = DropTextFiguresAgent(engine="fake", **({"min_share": min_share} if min_share is not None else {}))
+    agent = DropTextFiguresAgent(engine="fake", **({"min_share": min_share} if min_share is not None else {}), **({"covered_share": covered_share} if covered_share is not None else {}))
     await agent.run(ctx)
     kept = [item.metadata["name"] for item in ctx.items if item.metadata.get("kind") == "image"]
     return page, ctx, kept
