@@ -16,8 +16,21 @@ if TYPE_CHECKING:
 from ..core.config import settings
 from ..core.model import ByteContent, JqExpression, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import Figure, OcrBuilderParams, OcrOutputFormat
-from ..pdf import PDFIUM, Pdf, area, intersect, rasterize, visible_regions
+from ..pdf import PDFIUM, Page, Pdf, Rect, area, intersect, rasterize, visible_regions
 from ..port.ocr import image_marker
+
+
+def image_regions(page: Page, *, padding: float = 0, include_vector: bool = False, include_tables: bool = False, clip: bool = True) -> list[Rect]:
+    regions = page.image_boxes()
+    tables = [] if include_tables or not include_vector else page.table_boxes()
+    if include_vector:
+        regions.extend(rect for rect in page.drawing_clusters() if not any(area(intersect(rect, table)) >= area(rect) * 0.8 for table in tables))
+    return [intersect((r[0] - padding, r[1] - padding, r[2] + padding, r[3] + padding), page.rect) if padding else r for r in visible_regions(page, regions, clip=clip)]
+
+
+def figure_item(parent: KnowledgeItem, page_number: int, rect: Rect, png: bytes, id: uuid.UUID | None = None) -> KnowledgeItem:
+    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "bbox_unit": "pt", "source": "pdf"}
+    return KnowledgeItem(id=id or uuid.uuid4(), content=ByteContent.from_bytes(png, content_type="image/png", content_encoding="binary"), tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata)
 
 
 class ImageExtractionAgent(BaseModel, Step):
@@ -75,14 +88,8 @@ class ImageExtractionAgent(BaseModel, Step):
             for page_number in range(1, len(pdf) + 1):
                 page = pdf.page(page_number - 1)
 
-                regions = page.image_boxes()
-                tables = [] if self.include_tables or not self.include_vector else page.table_boxes()
-                if self.include_vector:
-                    regions.extend(rect for rect in page.drawing_clusters() if not any(area(intersect(rect, table)) >= area(rect) * 0.8 for table in tables))
-
                 seen: dict[bytes, uuid.UUID] = {}
-                for rect in visible_regions(page, regions):
-                    rect = intersect((rect[0] - self.padding, rect[1] - self.padding, rect[2] + self.padding, rect[3] + self.padding), page.rect)
+                for rect in image_regions(page, padding=self.padding, include_vector=self.include_vector, include_tables=self.include_tables):
                     content = page.render_png(rect, self.dpi)
                     duplicate = self.deduplicate and content in seen
                     id = seen[content] if duplicate else uuid.uuid4()
@@ -95,8 +102,7 @@ class ImageExtractionAgent(BaseModel, Step):
                     if duplicate:
                         continue
 
-                    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "bbox_unit": "pt", "source": "pdf"}
-                    extracted.append(KnowledgeItem(id=id, content=ByteContent.from_bytes(content, content_type="image/png", content_encoding="binary"), tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata))
+                    extracted.append(figure_item(parent, page_number, rect, content, id))
 
             if self.mode != "preserve":
                 parent.content = ByteContent.from_bytes(pdf.to_bytes(), content_type="application/pdf", content_encoding=parent.content.encoding)

@@ -22,10 +22,11 @@ if TYPE_CHECKING:
 
 from ..core.config import settings
 from ..core.content import markdown_content, page_items, page_text
-from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
+from ..core.model import KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import OcrBuilderParams, OcrOutputFormat
-from ..pdf import PDFIUM, Pdf, Rect, area, intersect, visible_regions
+from ..pdf import PDFIUM, Pdf, Rect, area, intersect
 from ..port.ocr import image_marker, replace_marker
+from .document import figure_item, image_regions
 from .page import PageBlock, page_source
 
 DPI = 240
@@ -76,7 +77,7 @@ def _recover(data: bytes, figures: list[KnowledgeItem], covered_share: float) ->
         covered = [_points(figure, pdf_page.rect[2]) for figure in figures]
         return [
             (box, pdf_page.render_png(box, DPI))
-            for box in sorted(visible_regions(pdf_page, pdf_page.image_boxes(), clip=False), key=lambda b: (b[1], b[0]))
+            for box in sorted(image_regions(pdf_page, clip=False), key=lambda b: (b[1], b[0]))
             if not any(area(intersect(box, c)) > covered_share * area(box) for c in covered)
         ]
 
@@ -127,17 +128,9 @@ class RecoverFiguresAgent(BaseModel, Step):
             found = await _read_pdf(ctx, page, "recover_figures", _recover, _figures_of(ctx, page), self.covered_share)
             recovered = []
             for box, png in found:
-                figure_id = uuid.uuid4()
-                added.append(
-                    KnowledgeItem(
-                        id=figure_id,
-                        content=ByteContent.from_bytes(png, content_type="image/png", content_encoding="binary"),
-                        tenant_id=page.tenant_id,
-                        source_uri=page.source_uri,
-                        metadata={"kind": "image", "parent_id": str(page.id), "page": page.metadata["page"], "bbox": [round(v, 3) for v in box], "bbox_unit": "pt", "source": "pdf"},
-                    )
-                )
-                recovered.append(str(figure_id))
+                figure = figure_item(page, page.metadata["page"], box, png)
+                added.append(figure)
+                recovered.append(str(figure.id))
             content = markdown_content(page, "\n\n".join([await page_text(ctx, page), *map(image_marker, recovered)])) if recovered else None
             updates.append((page, content, recovered))
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
