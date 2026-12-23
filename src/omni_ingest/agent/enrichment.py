@@ -149,6 +149,8 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
                 }
                 item.metadata = _assign(current_item_doc, self.path, output)["metadata"]
             else:
+                if isinstance(item_doc, dict) and item_doc.get("id") is not None:
+                    logger.warning("extract foreach document id %r matches no item, so the output is written to the pipeline metadata", item_doc["id"])
                 ctx.metadata = _assign({"metadata": ctx.metadata}, self.path, output)["metadata"]
             advance(f"extracted {done}/{len(selected_docs)}")
 

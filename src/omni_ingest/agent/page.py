@@ -6,7 +6,7 @@ import re
 from collections import Counter
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
@@ -16,8 +16,8 @@ from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, Ste
 from ..port.ocr import IMAGE_MARKER
 
 HEADING = re.compile(r"(#{1,6})\s+(.+)")
-LABEL = r"\(?(?:\d+|[^\W\d_]|[ivxIVX]{2,4})[.)]"
-BULLET = "-*+•◦▪●■–"
+LABEL = r"\(?(?:\d{1,3}|[^\W\d_A-Z]|[ivx]{2,4})[.)]"
+BULLET = "-*+•◦▪●■◆"
 SEPARATOR_CELL = re.compile(r":?-+:?")
 
 
@@ -31,6 +31,15 @@ class ReviewFlag(BaseModel):
     code: str
     reason: str
     step: str
+
+
+def _without_label(item: str, label: str) -> str:
+    if not label:
+        return item
+    if item.startswith(label):
+        return item[len(label) :].lstrip()
+    core = re.sub(r"\W", "", label)
+    return rest if core and (rest := re.sub(rf"^\(?{re.escape(core)}[.)]\s+", "", item)) != item else item
 
 
 def _flag(code: str, reason: str) -> ReviewFlag:
@@ -74,6 +83,13 @@ class BlockDecision(BaseModel):
     reason: str = ""
     label_of: str = ""
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_removed_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict) and (used := [key for key in ("box_of", "after_of") if data.get(key)]):
+            raise ValueError(f"{used} were removed from block decisions. place_by_layout places figures from the page layout.")
+        return data
+
     @field_validator("reason", "label_of", mode="before")
     @classmethod
     def _empty_if_none(cls, value: Any) -> Any:
@@ -85,7 +101,7 @@ class ParsePageAgent(BaseModel, Step):
     bullets: str = Field(default=BULLET, description="Characters that start a bulleted list item")
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
-        list_item = re.compile(rf"([{re.escape(self.bullets)}]|{self.label_pattern})\s+(\S.*)")
+        list_item = re.compile(rf"(?P<marker>[{re.escape(self.bullets)}]|{self.label_pattern})\s+(?P<text>\S.*)")
         pages = page_items(ctx)
         parsed = []
         ctx.progress(0, len(pages), "parsing pages")
@@ -140,7 +156,7 @@ class ParsePageAgent(BaseModel, Step):
                         if not levels or indent > levels[-1]:
                             levels.append(indent)
                         depths.append(len(levels) - 1)
-                    block.update(type="list", text="", items=[part[2] for part in parts], markers=[part[1] for part in parts], depths=depths)
+                    block.update(type="list", text="", items=[part["text"] for part in parts], markers=[part["marker"] for part in parts], depths=depths)
                 blocks.append(block)
             parsed.append((item, blocks))
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
@@ -246,7 +262,7 @@ class BuildPageAgent(BaseModel, Step):
                         label_reasons.append(_flag("list_labels", "list labels read from the page differ from the OCR numbering"))
                     block = {
                         **block,
-                        "items": [item[len(label) :].lstrip() if label and item.startswith(label) else item for item, label in zip(block["items"], item_labels, strict=True)],
+                        "items": [_without_label(item, label) for item, label in zip(block["items"], item_labels, strict=True)],
                         "markers": list(item_labels),
                     }
                 reasons = [

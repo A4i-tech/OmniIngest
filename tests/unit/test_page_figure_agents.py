@@ -12,7 +12,7 @@ from omni_ingest.agent import figure as figure_module
 from omni_ingest.agent.document import OcrAgent
 from omni_ingest.agent.figure import CleanFiguresAgent, DecodeCodesAgent, PlaceByLayoutAgent, RecoverFiguresAgent, xy_order
 from omni_ingest.agent.page import AggregateReviewFeedbackAgent, BuildPageAgent, ParsePageAgent, RemediationBlock
-from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
+from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource, StepStatus
 from omni_ingest.core.ocr import OcrOutputFormat
 from omni_ingest.core.pipeline import IngestionContext, PipelineRunner, create_pipeline_from_config, get_step_class
 from omni_ingest.pdf import PDFIUM, Pdf
@@ -582,9 +582,10 @@ async def _clean_figures(page_text, figures, crop_text, images=None, marker='<im
         metadata = {"kind": "image", "page": 1, "parent_id": str(page.id), "bbox": bbox, "name": name}
         if kind:
             metadata["figure_kind"] = {"kind": kind}
-        if source == "pdf":
+        if source in ("pdf", "extracted"):
             metadata["source"] = "pdf"
             metadata["bbox_unit"] = "pt"
+            metadata["recovered"] = source == "pdf"
         elif source == "nodpi":
             metadata["page_dimensions"] = {"width": 1200, "height": 1600}
         elif source != "bare":
@@ -1028,7 +1029,7 @@ async def test_build_page_records_a_dropped_list_and_a_dropped_table_in_full():
 
 
 async def test_the_page_and_figure_steps_build_from_a_pipeline_file(tmp_path):
-    names = ["recover_figures", "clean_figures", "parse_page", "place_by_layout", "build_page", "decode_codes"]
+    names = ["recover_figures", "clean_figures", "parse_page", "place_by_layout", "build_page", "decode_codes", "aggregate_review_feedback"]
     config = tmp_path / "pages.yaml"
     config.write_text("pipeline_id: pages\nsteps:\n" + "".join(f"  - agent: {name}\n" + ("    config:\n      engine: azure_mistral\n" if name == "clean_figures" else "") for name in names))
 
@@ -1833,3 +1834,155 @@ async def test_build_page_ignores_a_colour_use_in_the_decision():
     await BuildPageAgent().run(ctx)
 
     assert page.metadata["remediation"]["blocks"][0]["flags"] == []
+
+
+def _unchanged_ocr(ctx):
+    def factory(engine, params):
+        async def ocr(contents):
+            async for content in contents:
+                yield content, content
+
+        return ocr
+
+    ctx.ocr_factory = factory
+
+
+async def test_ocr_keeps_the_source_when_the_engine_returns_the_content_unchanged():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"%PDF page", content_type="application/pdf"), metadata={"page": 1})
+    ctx = create_ctx([page])
+    _unchanged_ocr(ctx)
+
+    await OcrAgent(engine="fake", keep_source=True).run(ctx)
+
+    assert await page.source.read(ctx) == b"%PDF page"
+
+
+async def test_a_second_ocr_with_keep_source_does_not_replace_the_original_source():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"%PDF page", content_type="application/pdf"), metadata={"page": 1})
+    ctx = create_ctx([page])
+    _fake_ocr(ctx)
+
+    await OcrAgent(engine="fake", keep_source=True).run(ctx)
+    await OcrAgent(engine="fake", keep_source=True).run(ctx)
+
+    assert await page.source.read(ctx) == b"%PDF page"
+
+
+@pytest.mark.parametrize("key", ["box_of", "after_of"])
+async def test_build_page_rejects_a_decision_that_uses_a_removed_field(key):
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": 4})
+    ctx = create_ctx([page])
+    await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep", key: "b2"}]
+
+    with pytest.raises(ValueError, match="place_by_layout"):
+        await BuildPageAgent().run(ctx)
+
+
+async def test_build_page_accepts_an_empty_removed_field():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": 4})
+    ctx = create_ctx([page])
+    await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep", "box_of": "", "after_of": ""}]
+
+    await BuildPageAgent().run(ctx)
+
+    assert page.metadata["remediation"]["blocks"][0]["text"] == "Body."
+
+
+@pytest.mark.parametrize("line", ["Q. What is a square?", "1947. India became independent.", "– Rabindranath Tagore"])
+async def test_parse_page_leaves_ordinary_text_as_a_paragraph(line):
+    blocks = await _parse_page_blocks(line)
+
+    assert [block["type"] for block in blocks] == ["paragraph"]
+
+
+async def test_parse_page_reads_a_diamond_bullet_as_a_list():
+    blocks = await _parse_page_blocks("◆ one\n◆ two")
+
+    assert (blocks[0]["type"], blocks[0]["items"]) == ("list", ["one", "two"])
+
+
+async def test_parse_page_keeps_the_item_text_when_label_pattern_has_its_own_group():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"12. Text of item\n13. More", content_type="text/markdown"), metadata={"page": 1})
+    ctx = create_ctx([page])
+
+    await ParsePageAgent(label_pattern=r"(\d+)\.").run(ctx)
+
+    block = page.metadata["blocks"][0]
+    assert (block["markers"], block["items"]) == (["12.", "13."], ["Text of item", "More"])
+
+
+async def test_build_page_strips_a_bullet_item_s_own_label_when_the_page_label_has_other_punctuation():
+    metadata = await _build_page("- a. A square\n- b. A circle", [("b1", "keep", "")], labels={"b1": ["(a)", "(b)"]})
+
+    block = metadata["remediation"]["blocks"][0]
+    assert (block["markers"], block["items"]) == (["(a)", "(b)"], ["A square", "A circle"])
+
+
+async def test_build_page_keeps_an_item_that_only_starts_with_the_same_letter():
+    metadata = await _build_page("- a square\n- b circle", [("b1", "keep", "")], labels={"b1": ["(a)", "(b)"]})
+
+    assert metadata["remediation"]["blocks"][0]["items"] == ["a square", "b circle"]
+
+
+def test_place_by_layout_gives_a_page_whose_text_layer_matches_no_block_its_own_reason():
+    blocks = [_placed_text("b1", "zzz qqq www"), _placed_figure("b2", "img")]
+    source = [("alpha", (50, 100, 90, 112)), ("beta", (95, 100, 130, 112)), ("gamma", (135, 100, 180, 112))]
+
+    placed, _, located = PlaceByLayoutAgent._place_between(blocks, source, {"img": (50, 200, 300, 350)})
+
+    reason = placed[1]["flags"][0]["reason"]
+    assert (located, "no text layer" in reason, "does not match" in reason) == (0, False, True)
+
+
+def test_place_by_layout_does_not_flag_a_page_that_holds_only_figures():
+    placed, _, _ = PlaceByLayoutAgent._place_between([_placed_figure("b1", "img")], [], {"img": (50, 200, 300, 350)})
+
+    assert placed[0].get("flags", []) == []
+
+
+async def test_place_by_layout_accepts_a_block_that_has_only_an_id_and_a_type():
+    ctx, figure = _layout_ctx(None)
+    ctx.items[0].metadata["blocks"] = [{"id": "b1", "type": "paragraph"}, {"id": "b2", "type": "figure", "image_id": str(figure.id)}]
+
+    result = await PlaceByLayoutAgent().run(ctx)
+
+    assert result.status == StepStatus.SUCCESS
+
+
+async def test_clean_figures_leaves_a_figure_from_image_extraction_alone_unless_its_kind_is_dropped():
+    page, ctx, kept = await _clean_figures("Plants make food.", [("box", [0, 0, 100, 700], "extracted", "picture")], {"box": "Root Stem Leaf Flower"})
+
+    assert "Root Stem Leaf Flower" not in await page.content.decode(ctx)
+    assert not page.metadata.get("dropped_figures")
+    assert len(kept) == 1
+
+
+async def test_decode_codes_writes_nothing_when_a_qr_figure_has_no_page_blocks():
+    page, figure = _qr_page(_codes_png([("QRCode", "https://example.org/x")]))
+
+    with pytest.raises(RuntimeError, match="no remediation blocks"):
+        await DecodeCodesAgent().run(create_ctx([page, figure]))
+
+    assert "codes" not in figure.metadata
+
+
+async def test_decode_codes_writes_the_link_text_from_the_template():
+    page, figure = _qr_page(_codes_png([("QRCode", "https://example.org/a")]))
+    page.metadata["remediation"] = {"blocks": [_block(figure, "Scan here")], "removed_artifacts": []}
+
+    await DecodeCodesAgent(link_text="{caption} ({address})").run(create_ctx([page, figure]))
+
+    (block,) = page.metadata["remediation"]["blocks"]
+    assert block["text"] == "[Scan here (https://example.org/a)](https://example.org/a)"
+
+
+async def test_decode_codes_uses_the_address_as_the_link_text_when_the_template_gives_nothing():
+    page, figure = _qr_page(_codes_png([("QRCode", "https://example.org/a")]))
+    page.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
+
+    await DecodeCodesAgent().run(create_ctx([page, figure]))
+
+    (block,) = page.metadata["remediation"]["blocks"]
+    assert block["text"] == "[https://example.org/a](https://example.org/a)"

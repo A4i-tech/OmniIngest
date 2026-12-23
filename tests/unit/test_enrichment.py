@@ -524,3 +524,29 @@ async def test_extract_agent_on_error_does_not_hide_auth_failures(monkeypatch):
 
     with pytest.raises(ModelHTTPError):
         await agent.run(ctx)
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_warns_when_a_foreach_document_names_no_item(monkeypatch, caplog):
+    agent = ExtractAgent(foreach='{id: "unrelated", text: "alpha"}', input=".text", path=".metadata.profile", prompt="Profile.", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"))]
+    use_test_model(agent, "profiled", monkeypatch)
+
+    with caplog.at_level("WARNING"):
+        await agent.run(ctx)
+
+    assert "unrelated" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_extract_agent_does_not_warn_for_a_document_without_an_id(monkeypatch, caplog):
+    agent = ExtractAgent(foreach='{text: "alpha"}', input=".text", path=".metadata.profile", prompt="Profile.", schema={"type": "string"})
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"alpha"))]
+    use_test_model(agent, "profiled", monkeypatch)
+
+    with caplog.at_level("WARNING"):
+        await agent.run(ctx)
+
+    assert caplog.text == ""

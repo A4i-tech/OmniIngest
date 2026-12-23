@@ -129,6 +129,7 @@ class RecoverFiguresAgent(BaseModel, Step):
             recovered = []
             for box, png in found:
                 figure = figure_item(page, page.metadata["page"], box, png)
+                figure.metadata["recovered"] = True
                 added.append(figure)
                 recovered.append(str(figure.id))
             content = ByteContent.from_text("\n\n".join([await page.text(ctx), *map(image_marker, recovered)]), "text/markdown", page.content.encoding) if recovered else None
@@ -208,8 +209,7 @@ class PlaceByLayoutAgent(BaseModel, Step):
                 raise RuntimeError(f"{where} has no {self.blocks_key}. Run parse_page first.")
             blocks = page.metadata[self.blocks_key]
             try:
-                for block in blocks:
-                    PageBlock.model_validate(block)
+                blocks = [{**block, **PageBlock.model_validate(block).model_dump()} for block in blocks]
             except ValidationError as e:
                 raise ValueError(f"{where}: {self.blocks_key} holds a block that is not a page block: {e}") from e
             tables = [block for block in blocks if block["type"] == "table"]
@@ -260,8 +260,14 @@ class PlaceByLayoutAgent(BaseModel, Step):
             if block["type"] != "figure" and (box := _locate([block["text"], *block["items"], *block["header"], *(cell for row in block["rows"] for cell in row)], source)):
                 located[block["id"]] = box
         if not located:
-            for figure in figures:
-                figure["flags"] = [*figure.get("flags", []), _placement("the PDF has no text layer to place this figure by, it stays where the OCR put it, check its place")]
+            if any(block["type"] != "figure" for block in blocks):
+                reason = (
+                    "the page text does not match any block of the PDF text layer, the figure stays where the OCR put it, check its place"
+                    if source
+                    else "the PDF has no text layer to place this figure by, it stays where the OCR put it, check its place"
+                )
+                for figure in figures:
+                    figure["flags"] = [*figure.get("flags", []), _placement(reason)]
             return blocks, 0, 0
         for figure in figures:
             if figure["image_id"] not in boxes:
@@ -316,7 +322,7 @@ class CleanFiguresAgent(BaseModel, Step):
             for page in pages
             for item in _figures_of(ctx, page)
             if item.id not in dropped
-            and (self._kind(item) in self.drop_kinds or item.metadata.get("source") == "pdf")
+            and (self._kind(item) in self.drop_kinds or item.metadata.get("recovered"))
             and not (self.skip_code_figures and (await _read_codes_of(ctx, item))[1])
         ]
         by_content = {id(item.content): (page, item) for page, item in remaining}
@@ -359,7 +365,7 @@ class CleanFiguresAgent(BaseModel, Step):
                     continue
                 if not re.search(rf'<image id="{re.escape(str(figure_id))}"\s*/>', text):
                     raise RuntimeError(f"Page {page.metadata['page']} ({page.id}): figure {figure_id} has no marker to replace.")
-                if figure.metadata.get("source") == "pdf" and await _starts_page(ctx, page, figure):
+                if figure.metadata.get("recovered") and await _starts_page(ctx, page, figure):
                     text = f"{crop_text}\n\n{replace_marker(text, figure_id)}"
                 else:
                     text = replace_marker(text, figure_id, crop_text)
@@ -396,6 +402,7 @@ class DecodeCodesAgent(BaseModel, Step):
     replaces_items: ClassVar[bool] = True
     labels: list[CodeLabel] = Field(default_factory=list, description="Alt text templates for decoded codes that are not QR codes. A code that matches none reads `<format>: <text>`")
     kind_key: str = Field(default="figure_kind", description="Metadata key of the figure classification, an object with a `kind` string")
+    link_text: str = Field(default="{caption}", description="Text of the Markdown link that replaces a QR code, with {caption} (the printed caption) and {address}. An empty result reads as the address")
     code_kind: str = Field(default="code", description="Figure kind that a QR code or barcode is classified as. Such a figure with no readable code is flagged for review")
 
     def _label(self, code: zxingcpp.Result) -> str:
@@ -409,8 +416,6 @@ class DecodeCodesAgent(BaseModel, Step):
         ctx.progress(0, len(figures), "reading codes")
         for done, item in enumerate(figures, 1):
             image, codes = await _read_codes_of(ctx, item)
-            if codes:
-                item.metadata["codes"] = [{"format": code.format.name, "text": code.text} for code in codes]
             decoded.append((item, image, codes))
             ctx.progress(done, len(figures), f"figure {done}/{len(figures)}")
         if decoded:
@@ -422,6 +427,9 @@ class DecodeCodesAgent(BaseModel, Step):
             parent = pages.get(str(item.metadata["parent_id"]))
             if parent is None or "remediation" not in parent.metadata:
                 raise RuntimeError(f"Figure {item.id} is a QR code, but its page has no remediation blocks. Run build_page before decode_codes.")
+        for item, _, codes in decoded:
+            if codes:
+                item.metadata["codes"] = [{"format": code.format.name, "text": code.text} for code in codes]
         blocks_of = {page_id: list(page.metadata["remediation"]["blocks"]) for page_id, page in pages.items() if "remediation" in page.metadata}
         stripped: dict[str, list[uuid.UUID]] = {}
         alt_texts: list[tuple[KnowledgeItem, dict[str, Any]]] = []
@@ -446,7 +454,7 @@ class DecodeCodesAgent(BaseModel, Step):
                         if page_id not in matched_pages:
                             matched_pages.append(page_id)
                         caption = " ".join(block["text"].split()) if alone else ""
-                        links = "\n".join(_link(caption, code.text) for code in codes)
+                        links = "\n".join(_link(self.link_text.format(caption=caption, address=code.text), code.text) for code in codes)
                         if alone:
                             flags = [*block["flags"], *([{"code": "qr_caption", "reason": "link text is the caption attached to the QR code, check that it belongs to it", "step": "decode_codes"}] if caption else [])]
                             rewritten.append({**block, "type": "paragraph", "text": links, "image_id": "", "flags": flags})

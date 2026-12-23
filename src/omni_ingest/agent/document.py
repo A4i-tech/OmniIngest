@@ -201,12 +201,12 @@ class OcrAgent(BaseModel, Step):
         extracted: list[KnowledgeItem] = []
         figures_failed = 0
         async for source, changed in ocr(contents()):
+            original = item_by_content_id[id(source)]
+            if self.keep_source and original.source is None:
+                original.source = source
             if changed is source:  # 'is' is the right way to test for identical
                 continue
 
-            original = item_by_content_id[id(source)]
-            if self.keep_source:
-                original.source = source
             original.content = changed
             for key in ("ocr_header", "ocr_footer"):
                 if key in changed.metadata:

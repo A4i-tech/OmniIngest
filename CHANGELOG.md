@@ -9,8 +9,8 @@ This release is 3.0.0. It removes `page_image`, `box_of`, `after_of`, `drop_text
 ### Added
 
 - `bbox_unit` on a figure item says whether `bbox` is in points (`pt`, set by `recover_figures` and `image_extraction`) or pixels. The figure steps read it where they used `source: pdf`.
-- `label_pattern` and `bullets` on `parse_page` and `build_page`. The default label is a number, a single letter of any script or a Roman numeral.
-- `labels`, `kind_key` and `code_kind` on `decode_codes`, and `metadata.codes` on a figure that holds codes.
+- `label_pattern` and `bullets` on `parse_page` and `build_page`. The default label is a number of up to three digits, a single letter that is not an ASCII capital, or a lowercase Roman numeral. The default bullets do not include the en dash and do include `◆`. The marker and the text are named groups, so a `label_pattern` can have groups of its own.
+- `labels`, `kind_key`, `code_kind` and `link_text` on `decode_codes`, and `metadata.codes` on a figure that holds codes.
 - `drop_kinds`, `kind_key` and `skip_code_figures` on `clean_figures`.
 - `blocks_key` on `place_by_layout`, which reports `unmatched_tables` and `located`.
 - `covered_share` on `recover_figures` and `clean_figures`, the share of a figure that another figure must cover. It was a fixed 0.5.
@@ -25,6 +25,15 @@ This release is 3.0.0. It removes `page_image`, `box_of`, `after_of`, `drop_text
 - `KnowledgeItem.text(ctx)` decodes an item's text and names the page and id when it is not text. `ByteContent.from_text(text, content_type, content_encoding)` builds text content.
 
 ### Changed
+
+- A pipeline that has `build_page`, `place_by_layout` or `decode_codes` without a later `aggregate_review_feedback` fails to load.
+- A block decision with a non-empty `box_of` or `after_of` is rejected, with a message that points to `place_by_layout`.
+- `ocr` with `keep_source` keeps the source of an item whose content it left unchanged, and does not replace a source that is already set.
+- An `after` validation no longer serializes `source`.
+- `recover_figures` sets `recovered` on its figures, and `clean_figures` uses it instead of `source: pdf`, which `image_extraction` also sets.
+- `place_by_layout` says the PDF has no text layer only when the page has no words, gives a page whose text matches no block its own reason, and adds no flag to a page with no other block.
+- `decode_codes` reads every code before it writes `codes` to a figure, so a QR figure with no page blocks fails without a partial write.
+- `extract` logs a warning when a `foreach` document has an `id` that matches no item.
 
 - `decode_codes` writes a paragraph that holds a Markdown link `[caption or address](address)` for a figure that is only QR codes, where it used to write the bare address. A consumer that reads `remediation.blocks[].text` as a URL must read the link.
 - `build_page` sets `remediation.blocks[].markers` from `list_labels`, or from the OCR numbering when there are none, and removes the label from `items` when the OCR left it in the item text.
