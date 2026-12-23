@@ -8,6 +8,10 @@ This release is 2.0.3. It removes `page_image`, `box_of`, `after_of` and `drop_t
 
 ### Added
 
+- A span for each pipeline run and each step, so the model calls of one run form one trace. `ctx.metadata["trace_name"]` names it.
+- A span for each Mistral, Azure Mistral, Sarvam and Azure Document Intelligence OCR call, with the media type, size and SHA-256 hash of the input. `ctx.metadata["trace_ocr_output"]` also records the returned text.
+- `set_tracer_provider` in `omni_ingest.core.tracing`, for a host app that gives Langfuse its own tracer provider.
+- `name` on a pipeline step, the label of the step in traces.
 - `bbox_unit` on a figure item says whether `bbox` is in points (`pt`, set by `recover_figures` and `image_extraction`) or pixels. The figure steps read it where they used `source: pdf`.
 - `label_blocklist` on `parse_page`, the markers that never start a list item.
 - `label_pattern` and `bullets` on `parse_page` and `build_page`. The default label is a number of up to three digits, a single letter, or a Roman numeral. The default bullets do not include the en dash and do include `◆`. The marker and the text are named groups, so a `label_pattern` can have groups of its own.
@@ -27,6 +31,8 @@ This release is 2.0.3. It removes `page_image`, `box_of`, `after_of` and `drop_t
 
 ### Changed
 
+- The Langfuse `step` tag is now two tags, `step_type` and `step_name`. Change saved filters and evaluators that use `metadata.step`.
+- `opentelemetry-api>=1.28` is a direct dependency.
 - Every block that `parse_page` and `build_page` write now also has `table_of`, `row`, `col` and `flags`.
 - A pipeline that has `build_page`, `place_by_layout` or `decode_codes` without a later `aggregate_review_feedback` fails to load.
 - A block decision with a non-empty `box_of` or `after_of` is rejected, with a message that points to `place_by_layout`.
