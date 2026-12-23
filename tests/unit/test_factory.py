@@ -420,3 +420,40 @@ def test_pipeline_rejects_replacing_image_extraction_with_chunking_in_one_stage(
 
     with pytest.raises(ValueError, match="both replace ctx.items"):
         _pipeline(tmp_path, steps)
+
+
+def test_pipeline_validation_does_not_serialize_a_binary_source():
+    runner = PipelineRunner([])
+    ctx = IngestionContext(resource=ResolvedResource(uri="", content=ByteContent.from_bytes(b"")))
+    source = ByteContent.from_bytes(b"%PDF-1.7\xff\xfe", content_encoding="binary")
+    result = StepResult(status=StepStatus.SUCCESS, items=[KnowledgeItem(content=ByteContent.from_bytes(b"x"), source=source, metadata={"page": 1})])
+
+    check = ValidationCheck(mode="after", expr='.result.items[0].metadata.page == 1 and (.result.items[0] | has("source") | not)', message="bad")
+    assert runner._validate(ctx, [check], {"after"}, result) == (None, False)
+
+
+def _pipeline_file(tmp_path, agents):
+    path = tmp_path / "pipeline.yaml"
+    path.write_text(yaml.dump({"steps": [{"agent": agent, "config": config} for agent, config in agents]}))
+    return path
+
+
+@pytest.mark.parametrize("flagging", ["build_page", "place_by_layout", "decode_codes"])
+def test_pipeline_load_fails_when_a_flag_writing_step_has_no_later_aggregate(tmp_path, flagging):
+    path = _pipeline_file(tmp_path, [(flagging, {}), ("transform", {"value": "."})])
+
+    with pytest.raises(ValueError, match=rf"{flagging}.*aggregate_review_feedback"):
+        create_pipeline_from_config(path)
+
+
+def test_pipeline_load_fails_when_the_aggregate_runs_before_a_flag_writing_step(tmp_path):
+    path = _pipeline_file(tmp_path, [("aggregate_review_feedback", {}), ("build_page", {})])
+
+    with pytest.raises(ValueError, match="build_page.*aggregate_review_feedback"):
+        create_pipeline_from_config(path)
+
+
+def test_pipeline_load_accepts_an_aggregate_after_every_flag_writing_step(tmp_path):
+    path = _pipeline_file(tmp_path, [("place_by_layout", {}), ("build_page", {}), ("decode_codes", {}), ("aggregate_review_feedback", {})])
+
+    create_pipeline_from_config(path)

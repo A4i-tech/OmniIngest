@@ -108,6 +108,9 @@ class IngestionContext(Generic[ResourceT]):  # noqa: UP046
             event.publish(event.PipelineStepProgressEvent(run_id=self.run_id, tenant_id=self.tenant_id, step_name=step_name, step=step, completed=completed, total=total, message=message))
 
 
+FLAG_WRITING_STEPS = {"build_page", "place_by_layout", "decode_codes"}
+AGGREGATE_STEP = "aggregate_review_feedback"
+REMOVED_STEPS = {"page_image": "Set keep_source: true on ocr.", "drop_text_figures": "Use clean_figures."}
 StepFactory: TypeAlias = dict[str, type[Step]]
 _STEP_FACTORY: StepFactory = {
     "text": agent.modality.TextAgent,
@@ -119,12 +122,13 @@ _STEP_FACTORY: StepFactory = {
     "page_stitching": agent.chunking.PageStitchingAgent,
     "timed_chunking": agent.chunking.TimedChunkingAgent,
 
-    "page_image": agent.page.PageImageAgent,
     "parse_page": agent.page.ParsePageAgent,
     "build_page": agent.page.BuildPageAgent,
+    "aggregate_review_feedback": agent.governance.AggregateReviewFeedbackAgent,
 
     "recover_figures": agent.figure.RecoverFiguresAgent,
-    "drop_text_figures": agent.figure.DropTextFiguresAgent,
+    "clean_figures": agent.figure.CleanFiguresAgent,
+    "place_by_layout": agent.figure.PlaceByLayoutAgent,
     "decode_codes": agent.figure.DecodeCodesAgent,
 
     "prompt": agent.enrichment.PromptAgent,
@@ -311,7 +315,7 @@ class PipelineRunner:
             "items": [{"id": str(item.id), "source_uri": item.source_uri, "metadata": item.metadata} for item in ctx.items],
         }
         if result is not None:
-            doc["result"] = result.model_dump(mode="json", exclude={"items": {"__all__": {"content"}}})
+            doc["result"] = result.model_dump(mode="json", exclude={"items": {"__all__": {"content", "original_content"}}})
         for check in validation:
             if check.mode not in modes:
                 continue
@@ -367,6 +371,8 @@ def register_step(id: str, cls: type[Step], override: bool = False):
 def get_step_class(id: str, factory: StepFactory | None = None) -> type[Step]:
     factory = factory or _STEP_FACTORY
     if id not in factory:
+        if id in REMOVED_STEPS:
+            raise ValueError(f"{id} was removed in 3.0.0. {REMOVED_STEPS[id]}")
         raise ValueError(f"Step {id} not found")
     return factory[id]
 
@@ -392,7 +398,12 @@ def create_pipeline_from_config(config_path: Path, factory: StepFactory | None =
     stages: dict[str, list[Step]] = {}
     descriptions = {}
     validations = {}
-    for s in _flatten_steps(_resolve_pipeline_steps(config, config_args or {}, config_path), config_path.parent, factory):
+    flat = _flatten_steps(_resolve_pipeline_steps(config, config_args or {}, config_path), config_path.parent, factory)
+    agents = [s.agent for s in flat]
+    for index, name in enumerate(agents):
+        if name in FLAG_WRITING_STEPS and AGGREGATE_STEP not in agents[index + 1 :]:
+            raise ValueError(f"Step {name} adds review flags, so a later {AGGREGATE_STEP} step must merge them. Add {AGGREGATE_STEP} after it.")
+    for s in flat:
         stage = s.stage if s.stage is not None else f"stage-{len(stages) + 1}-{uuid4().hex[:8]}"
         if stage in stages and stage != next(reversed(stages)):
             raise ValueError(f"Stage {stage} must be contiguous")

@@ -14,10 +14,15 @@ if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
 from ..core.config import settings
-from ..core.content import image_marker
 from ..core.model import ByteContent, JqExpression, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import Figure, OcrBuilderParams, OcrOutputFormat
-from ..pdf import PDFIUM, Pdf, area, intersect, rasterize, visible_regions
+from ..pdf import PDFIUM, Pdf, Rect, image_regions, rasterize
+from ..port.ocr import image_marker
+
+
+def figure_item(parent: KnowledgeItem, page_number: int, rect: Rect, png: bytes, id: uuid.UUID | None = None) -> KnowledgeItem:
+    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "bbox_unit": "pt", "source": "pdf"}
+    return KnowledgeItem(id=id or uuid.uuid4(), content=ByteContent.from_bytes(png, content_type="image/png", content_encoding="binary"), tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata)
 
 
 class ImageExtractionAgent(BaseModel, Step):
@@ -75,14 +80,8 @@ class ImageExtractionAgent(BaseModel, Step):
             for page_number in range(1, len(pdf) + 1):
                 page = pdf.page(page_number - 1)
 
-                regions = page.image_boxes()
-                tables = [] if self.include_tables or not self.include_vector else page.table_boxes()
-                if self.include_vector:
-                    regions.extend(rect for rect in page.drawing_clusters() if not any(area(intersect(rect, table)) >= area(rect) * 0.8 for table in tables))
-
                 seen: dict[bytes, uuid.UUID] = {}
-                for rect in visible_regions(page, regions):
-                    rect = intersect((rect[0] - self.padding, rect[1] - self.padding, rect[2] + self.padding, rect[3] + self.padding), page.rect)
+                for rect in image_regions(page, padding=self.padding, include_vector=self.include_vector, include_tables=self.include_tables):
                     content = page.render_png(rect, self.dpi)
                     duplicate = self.deduplicate and content in seen
                     id = seen[content] if duplicate else uuid.uuid4()
@@ -95,8 +94,7 @@ class ImageExtractionAgent(BaseModel, Step):
                     if duplicate:
                         continue
 
-                    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "source": "pdf"}
-                    extracted.append(KnowledgeItem(id=id, content=ByteContent.from_bytes(content, content_type="image/png", content_encoding="binary"), tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata))
+                    extracted.append(figure_item(parent, page_number, rect, content, id))
 
             if self.mode != "preserve":
                 parent.content = ByteContent.from_bytes(pdf.to_bytes(), content_type="application/pdf", content_encoding=parent.content.encoding)
@@ -163,6 +161,7 @@ class OcrAgent(BaseModel, Step):
     image_min_size: PositiveInt | None = Field(default=None, description="Smallest figure edge in pixels to extract")
     extract_header_footer: bool = Field(default=False, description="Keep page headers and footers out of the text and store them in item metadata")
     deduplicate: bool = Field(default=False, description="Create one image item for figures with identical bytes. Needs extract_images")
+    keep_source: bool = Field(default=False, description="Keep each item's content before OCR on item.original_content, so later steps can show the model the page")
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         item_docs = [{"id": str(item.id), "metadata": item.metadata, "source_uri": item.source_uri} for item in ctx.items]
@@ -194,10 +193,12 @@ class OcrAgent(BaseModel, Step):
         extracted: list[KnowledgeItem] = []
         figures_failed = 0
         async for source, changed in ocr(contents()):
+            original = item_by_content_id[id(source)]
+            if self.keep_source and original.original_content is None:
+                original.original_content = source
             if changed is source:  # 'is' is the right way to test for identical
                 continue
 
-            original = item_by_content_id[id(source)]
             original.content = changed
             for key in ("ocr_header", "ocr_footer"):
                 if key in changed.metadata:

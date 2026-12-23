@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import io
 import math
+import re
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
@@ -16,6 +17,7 @@ from pypdf.generic import ArrayObject, ByteStringObject, ContentStream, Dictiona
 
 Rect = tuple[float, float, float, float]
 Matrix = tuple[float, float, float, float, float, float]
+WORD = re.compile(r"\w+")
 
 
 def intersect(a: Rect, b: Rect) -> Rect:
@@ -38,6 +40,14 @@ def visible_regions(page: Page, regions: Iterable[Rect], *, clip: bool = True) -
 PDFIUM = ThreadPoolExecutor(max_workers=1)  # PDFium is not thread-safe, even across documents
 
 _PNG_MODES = {"1", "L", "LA", "P", "RGB", "RGBA"}
+
+
+def image_regions(page: Page, *, padding: float = 0, include_vector: bool = False, include_tables: bool = False, clip: bool = True) -> list[Rect]:
+    regions = page.image_boxes()
+    tables = [] if include_tables or not include_vector else page.table_boxes()
+    if include_vector:
+        regions.extend(rect for rect in page.drawing_clusters() if not any(area(intersect(rect, table)) >= area(rect) * 0.8 for table in tables))
+    return [intersect((r[0] - padding, r[1] - padding, r[2] + padding, r[3] + padding), page.rect) if padding else r for r in visible_regions(page, regions, clip=clip)]
 
 
 def _near(a: Rect, b: Rect, gap: float) -> bool:
@@ -104,8 +114,17 @@ def _within(e: Rect, box: Rect) -> bool:
 
 def _lines(positions: Iterable[float]) -> int:
     # Rule positions within 3 pt count as one line, as in PyMuPDF snapping
-    ordered = sorted(positions)
-    return sum(b - a > 3 for a, b in zip(ordered, ordered[1:], strict=False)) + 1 if ordered else 0
+    return len(_snap(positions))
+
+
+def _snap(positions: Iterable[float]) -> list[float]:
+    groups: list[list[float]] = []
+    for position in sorted(positions):
+        if groups and position - groups[-1][-1] <= 3:
+            groups[-1].append(position)
+        else:
+            groups.append([position])
+    return [sum(group) / len(group) for group in groups]
 
 
 def _mul(m: Matrix, n: Matrix) -> Matrix:
@@ -445,10 +464,21 @@ class Page:
         # PDFium types some image-painted shapes as shading objects, so count them as images
         return boxes + [self._box(*o.get_bounds()) for o in self._objects(raw.FPDF_PAGEOBJ_SHADING)]
 
+    def word_boxes(self) -> list[tuple[str, Rect]]:
+        textpage = self._page.get_textpage()
+        words = []
+        for match in WORD.finditer(textpage.get_text_range()):
+            boxes = [self._box(*textpage.get_charbox(index)) for index in range(match.start(), match.end())]
+            words.append((match.group().lower(), (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))))
+        return words
+
     def drawing_clusters(self) -> list[Rect]:
         return _cluster(self._path_boxes(), 3)
 
     def table_boxes(self) -> list[Rect]:
+        return [box for box, _, _ in self.table_grids()]
+
+    def table_grids(self) -> list[tuple[Rect, list[float], list[float]]]:
         h: list[Rect] = []
         v: list[Rect] = []
         for o, m in self._nested(raw.FPDF_PAGEOBJ_PATH):
@@ -467,7 +497,7 @@ class Page:
             rows = [e[1] for e in hs if _lines(x[0] for x in vs if e[0] - 1 <= x[0] <= e[2] + 1 and x[1] - 1 <= e[1] <= x[3] + 1) >= 3]
             cols = [e[0] for e in vs if _lines(y[1] for y in hs if e[1] - 1 <= y[1] <= e[3] + 1 and y[0] - 1 <= e[0] <= y[2] + 1) >= 3]
             if _lines(rows) >= 3 and _lines(cols) >= 3:
-                tables.append(box)
+                tables.append((box, _snap(rows), _snap(cols)))
         return tables
 
     def render_png(self, clip: Rect, dpi: int) -> bytes:
