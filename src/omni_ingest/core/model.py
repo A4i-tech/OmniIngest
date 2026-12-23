@@ -213,6 +213,7 @@ class AgentMixin:
     model: KnownModelName | str | None = Field(default=None, description="Model to use for this step")
     toolsets: list[str] = Field(default_factory=list, description="Toolsets to enable for the agent")
     retries: int | None = Field(default=None, description="Per-category retry budgets for tools and output validation")
+    name: str | None = Field(default=None, description="Step name shown in traces, for example book_profile")
 
     @overload
     def _agent(self, ctx: IngestionContext[Any], deps_type: type[object] = object, output_type: OutputSpec[str] = str, capabilities: Sequence[AgentCapability[object]] | None = None) -> Agent[object, str]: ...
@@ -229,7 +230,7 @@ class AgentMixin:
             raise ValueError(f"Toolsets not configured in context: {missing}")
         model = self.model or settings.default_chat_completion_model
         toolsets = [tool_vendors[k] for k in self.toolsets]
-        return Agent(model=model, toolsets=toolsets, retries=self.retries, deps_type=deps_type, output_type=output_type, capabilities=capabilities)
+        return Agent(model=model, name=self.name, toolsets=toolsets, retries=self.retries, deps_type=deps_type, output_type=output_type, capabilities=capabilities)
 
 
 ValidationMode: TypeAlias = Literal["condition", "before", "plain", "after"]

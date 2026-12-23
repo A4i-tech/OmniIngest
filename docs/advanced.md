@@ -354,7 +354,7 @@ The `params` argument sets pipeline parameters. The `output` argument accepts an
 
 ## Tracing with Langfuse
 
-OmniIngest does not set up tracing. The host app does all setup. OmniIngest only tags model calls.
+OmniIngest does not set up tracing. The host app does all setup. OmniIngest tags model calls and creates spans for steps and provider calls.
 
 The host app must do these steps:
 
@@ -377,6 +377,23 @@ Agent.instrument_all(settings)
 Embedder.instrument_all(settings)
 ```
 
+OmniIngest creates these OpenTelemetry spans:
+
+- One span for each step. The span name is the step `name`, then the step `description`, then the step type.
+- One span for each OCR, translation, speech-to-text and text-to-speech call that does not go through pydantic-ai. The span records the provider and the model. It does not record page content or error text.
+
+The spans do nothing when the host app did not set up tracing.
+
+To name a model step, set `name` in its configuration:
+
+```yaml
+- agent: extract
+  config:
+    name: book_profile
+```
+
+The name becomes the step tag and the agent name. Without it, every `extract` step has the same tag.
+
 OmniIngest tags each model call with three values:
 
 - The Langfuse session. This is `ctx.metadata["trace_session"]`, or the run ID if you do not set it.
@@ -385,10 +402,7 @@ OmniIngest tags each model call with three values:
 
 The tags do nothing when Langfuse is not installed. They also do nothing when the host app did not set up Langfuse.
 
-OmniIngest does not trace these calls:
-
-- Translator calls and speech-to-text calls that use the OpenAI client directly.
-- Mistral and Sarvam OCR calls.
+The tests in `tests/unit/test_tracing_coverage.py` fail when a registered engine or an adapter SDK call has no span. They also fail when another module imports a known provider SDK or HTTP client. A new SDK must go in their list.
 
 ## PDF handling
 

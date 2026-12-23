@@ -31,6 +31,7 @@ from ..core.config import settings
 from ..core.content import image_marker
 from ..core.model import AgentMixin, ByteContent
 from ..core.ocr import Figure, Ocr, OcrBuilderParams, OcrFactory, OcrOutputFormat, simple
+from ..core.tracing import model_span
 
 logger = logging.getLogger(__name__)
 
@@ -86,18 +87,19 @@ def sarvam_ocr_builder(params: OcrBuilderParams) -> Ocr:
     async def one(client: SarvamAI, item: ByteContent, sem: asyncio.Semaphore):
         async with sem:
             data = await item.read(params.ctx)
-            job = client.doc_ai.digitise(file=[data], output_format=output_format, **({"language": params.src_lang} if params.src_lang is not None else {}))
-            while True:
-                st = client.doc_ai.get_status(job_id=job.job_id)
-                print(f"status={st.status} pages={st.usage.pages_processed}/{st.usage.pages_total}")
-                if st.status.lower() in {"completed", "partially_completed", "failed", "rejected"}:
-                    break
-                await asyncio.sleep(5)
+            with model_span("ocr", "sarvam"):
+                job = client.doc_ai.digitise(file=[data], output_format=output_format, **({"language": params.src_lang} if params.src_lang is not None else {}))
+                while True:
+                    st = client.doc_ai.get_status(job_id=job.job_id)
+                    print(f"status={st.status} pages={st.usage.pages_processed}/{st.usage.pages_total}")
+                    if st.status.lower() in {"completed", "partially_completed", "failed", "rejected"}:
+                        break
+                    await asyncio.sleep(5)
 
-            if st.status not in {"completed", "partially_completed"}:
-                raise RuntimeError(f"SarvamAI job terminated unexpectedly ({st.status})")
+                if st.status not in {"completed", "partially_completed"}:
+                    raise RuntimeError(f"SarvamAI job terminated unexpectedly ({st.status})")
 
-            dl = client.doc_ai.get_download_url(job_id=job.job_id)
+                dl = client.doc_ai.get_download_url(job_id=job.job_id)
             resources = [r async for r in read_resources(dl.url, headers=dl.headers)]
             if len(resources) != 1:
                 raise RuntimeError(f"SarvamAI returned unexpected number of resources ({len(resources)})")
@@ -159,14 +161,16 @@ def azure_di_ocr_builder(params: OcrBuilderParams) -> Ocr:
 
     async def one(client: DocumentIntelligenceClient, item: ByteContent, sem: asyncio.Semaphore):
         async with sem:
-            poller = await client.begin_analyze_document(
-                "prebuilt-layout",
-                AnalyzeDocumentRequest(bytes_source=await item.read(params.ctx)),
-                locale=params.src_lang, output_content_format=output_content_format,
-                output=[AnalyzeOutputOption.FIGURES],
-            )
-            result = await poller.result()
-            found, failed = await _figures(client, result, poller.details.get("operation_id"))
+            data = await item.read(params.ctx)
+            with model_span("ocr", "azure.document_intelligence", "prebuilt-layout"):
+                poller = await client.begin_analyze_document(
+                    "prebuilt-layout",
+                    AnalyzeDocumentRequest(bytes_source=data),
+                    locale=params.src_lang, output_content_format=output_content_format,
+                    output=[AnalyzeOutputOption.FIGURES],
+                )
+                result = await poller.result()
+                found, failed = await _figures(client, result, poller.details.get("operation_id"))
         changed = ByteContent.from_bytes(result.content.encode("utf-8"), params.format.mime_type)
         if found:
             changed.metadata["figures"] = found
@@ -241,7 +245,8 @@ def _mistral_builder(params: OcrBuilderParams, *, models, utils, make_client) ->
             content_type = await item.content_type(params.ctx)
             uri = f"data:{content_type};base64,{base64.b64encode(await item.read(params.ctx)).decode()}"
             document = models.ImageURLChunk(image_url=uri) if content_type.startswith("image/") else models.DocumentURLChunk(document_url=uri)
-            result = await client.ocr.process_async(model=settings.mistral_ocr_model, document=document, **options)
+            with model_span("ocr", "mistral_ai", settings.mistral_ocr_model):
+                result = await client.ocr.process_async(model=settings.mistral_ocr_model, document=document, **options)
         if not result.pages:
             raise RuntimeError("Mistral Document AI returned no pages, cannot silently produce empty OCR output")
         texts: list[str] = []
@@ -290,11 +295,14 @@ def azure_mistral_ocr_builder(params: OcrBuilderParams) -> Ocr:
                             make_client=lambda retry: MistralAzure(api_key=key, server_url=endpoint, retry_config=retry))
 
 
+OCR_BUILDERS = {
+    "azure_di": azure_di_ocr_builder,
+    "azure_mistral": azure_mistral_ocr_builder,
+    "llm": llm_ocr_builder,
+    "mistral": mistral_ocr_builder,
+    "sarvam": sarvam_ocr_builder,
+}
+
+
 def default_factory() -> OcrFactory:
-    return simple({
-        "azure_di": azure_di_ocr_builder,
-        "azure_mistral": azure_mistral_ocr_builder,
-        "llm": llm_ocr_builder,
-        "mistral": mistral_ocr_builder,
-        "sarvam": sarvam_ocr_builder,
-    })
+    return simple(OCR_BUILDERS)

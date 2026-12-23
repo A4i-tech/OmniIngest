@@ -2,6 +2,13 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- A span for each pipeline step, and for each OCR, translation and speech call that does not go through pydantic-ai. See "Tracing with Langfuse" in `docs/advanced.md`.
+- Optional `name` on `extract`, `prompt` and `text` steps. It becomes the trace step tag and the agent name.
+
 ## [2.0.2] - 2026-12-18
 
 ### Added

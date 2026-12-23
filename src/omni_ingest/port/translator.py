@@ -17,6 +17,7 @@ from pydantic import create_model
 from sarvamai import AsyncSarvamAI, TranslateModel
 
 from ..core.config import KnownTranslationModelName, settings
+from ..core.tracing import model_span
 
 if TYPE_CHECKING:
     from ..core.protocol import Translator
@@ -113,7 +114,8 @@ class AzureTranslator:
 
     async def _translate(self, src: str | None, dst: str, text: str, text_type: str) -> str:
         item = TranslateInputItem(text=text, language=src, text_type=text_type, targets=[TranslationTarget(language=dst)])
-        return (await self.client.translate(body=[item]))[0].translations[0].text
+        with model_span("translate", "azure.ai.translator"):
+            return (await self.client.translate(body=[item]))[0].translations[0].text
 
 
 class OpenAITranslator:
@@ -152,19 +154,21 @@ class OpenAITranslator:
 
     async def _translate(self, src: str | None, dst: str, text: str) -> str:
         instructions = f"Translate the user's text{f' from {src}' if src else ''} into {dst}. Return only the translation, with no commentary, quotes, or code fences."
-        response = await self.client.chat.completions.create(model=self.model, messages=[{"role": "system", "content": instructions}, {"role": "user", "content": text}])
+        with model_span("translate", "openai", self.model):
+            response = await self.client.chat.completions.create(model=self.model, messages=[{"role": "system", "content": instructions}, {"role": "user", "content": text}])
         return response.choices[0].message.content or ""
 
     async def _translate_bulk(self, src: str | None, dst: str, strings: dict[str, str]) -> dict[str, str]:
         fields: dict[str, Any] = {key: (str, ...) for key in strings}
         schema = create_model("Translation", **fields)
         instructions = f"Translate each value in the user's JSON object{f' from {src}' if src else ''} into {dst}. Return one translated string per key, keeping the same keys."
-        response = await self.client.responses.parse(
-            model=self.model,
-            instructions=instructions,
-            input=json.dumps(strings),
-            text_format=schema,
-        )
+        with model_span("translate", "openai", self.model):
+            response = await self.client.responses.parse(
+                model=self.model,
+                instructions=instructions,
+                input=json.dumps(strings),
+                text_format=schema,
+            )
         if response.output_parsed is None:
             raise ValueError(f"Translation request returned no content (status={response.status!r})")
         return response.output_parsed.model_dump()
@@ -198,7 +202,8 @@ class SarvamTranslator:
         return await _translate_html(data, skip_fields, lambda html: self._translate(src, dst, html), self.MAX_BATCH_SIZE)
 
     async def _translate(self, src: str | None, dst: str, text: str) -> str:
-        response = await self.client.text.translate(input=text, source_language_code=src or "auto", target_language_code=dst, model=self.MODEL)
+        with model_span("translate", "sarvam", self.MODEL):
+            response = await self.client.text.translate(input=text, source_language_code=src or "auto", target_language_code=dst, model=self.MODEL)
         return cast(str, response.translated_text)
 
 
