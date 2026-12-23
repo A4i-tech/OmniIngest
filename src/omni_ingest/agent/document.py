@@ -14,10 +14,10 @@ if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
 from ..core.config import settings
-from ..core.content import image_marker
 from ..core.model import ByteContent, JqExpression, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import Figure, OcrBuilderParams, OcrOutputFormat
 from ..pdf import PDFIUM, Pdf, area, intersect, rasterize, visible_regions
+from ..port.ocr import image_marker
 
 
 class ImageExtractionAgent(BaseModel, Step):
@@ -95,7 +95,7 @@ class ImageExtractionAgent(BaseModel, Step):
                     if duplicate:
                         continue
 
-                    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "source": "pdf"}
+                    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "bbox_unit": "pt", "source": "pdf"}
                     extracted.append(KnowledgeItem(id=id, content=ByteContent.from_bytes(content, content_type="image/png", content_encoding="binary"), tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata))
 
             if self.mode != "preserve":

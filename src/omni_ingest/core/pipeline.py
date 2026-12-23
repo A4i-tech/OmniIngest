@@ -123,9 +123,8 @@ _STEP_FACTORY: StepFactory = {
     "build_page": agent.page.BuildPageAgent,
 
     "recover_figures": agent.figure.RecoverFiguresAgent,
-    "drop_text_figures": agent.figure.DropTextFiguresAgent,
-    "place_table_figures": agent.figure.PlaceTableFiguresAgent,
-    "place_figures": agent.figure.PlaceFiguresAgent,
+    "clean_figures": agent.figure.CleanFiguresAgent,
+    "place_by_layout": agent.figure.PlaceByLayoutAgent,
     "decode_codes": agent.figure.DecodeCodesAgent,
 
     "prompt": agent.enrichment.PromptAgent,

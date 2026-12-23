@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import re
 from typing import TYPE_CHECKING
 from urllib.parse import ParseResult, parse_qs, quote
 
@@ -14,14 +13,6 @@ from .model import ByteContent, KnowledgeItem, ResolvedResource
 
 if TYPE_CHECKING:
     from .pipeline import IngestionContext
-
-
-def image_marker(figure_id: object) -> str:
-    return f'<image id="{figure_id}"/>'
-
-
-def replace_marker(text: str, figure_id: object, replacement: str = "") -> str:
-    return re.sub(rf'<image id="{re.escape(str(figure_id))}"\s*/>', lambda _: replacement, text)
 
 
 def markdown_content(page: KnowledgeItem, text: str) -> ByteContent:

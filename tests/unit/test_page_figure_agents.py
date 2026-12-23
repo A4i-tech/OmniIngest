@@ -10,7 +10,7 @@ from PIL import Image
 
 from omni_ingest.agent import figure as figure_module
 from omni_ingest.agent.document import OcrAgent
-from omni_ingest.agent.figure import DecodeCodesAgent, DropTextFiguresAgent, PlaceFiguresAgent, PlaceTableFiguresAgent, RecoverFiguresAgent, xy_order
+from omni_ingest.agent.figure import CleanFiguresAgent, DecodeCodesAgent, PlaceByLayoutAgent, RecoverFiguresAgent, xy_order
 from omni_ingest.agent.page import BuildPageAgent, ParsePageAgent, RemediationBlock
 from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
 from omni_ingest.core.ocr import OcrOutputFormat
@@ -359,7 +359,7 @@ async def test_build_page_label_after_the_next_paragraph_is_accepted():
     ]
 
 
-async def _decode_codes(fmt, text, canvas=None):
+async def _decode_codes(fmt, text, canvas=None, **config):
     import zxingcpp
 
     code = Image.fromarray(zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(text, fmt))).convert("RGB")
@@ -373,7 +373,7 @@ async def _decode_codes(fmt, text, canvas=None):
     figure = KnowledgeItem(content=ByteContent.from_bytes(png.getvalue(), content_type="image/png"), metadata={"kind": "image", "parent_id": str(page.id)})
     page.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
     ctx = create_ctx([page, figure])
-    await DecodeCodesAgent().run(ctx)
+    await DecodeCodesAgent(**config).run(ctx)
     return page, figure, ctx
 
 
@@ -458,13 +458,15 @@ async def test_decode_codes_keeps_a_picture_with_a_qr_code_in_a_corner_and_adds_
     ]
 
 
-async def test_decode_codes_labels_an_ean13_that_starts_with_978_as_an_isbn():
+async def test_decode_codes_takes_the_alt_text_of_a_code_from_the_configured_label():
     import zxingcpp
 
-    page, figure, ctx = await _decode_codes(zxingcpp.BarcodeFormat.EAN13, "9780786838653")
+    labels = [{"format": "EAN13", "match": "^97[89]", "template": "ISBN: {text}"}]
+    page, figure, ctx = await _decode_codes(zxingcpp.BarcodeFormat.EAN13, "9780786838653", labels=labels)
 
     assert ctx.items == [page, figure]
     assert figure.metadata["accessibility"]["alt_text"] == "ISBN: 9780786838653"
+    assert figure.metadata["codes"] == [{"format": "EAN13", "text": "9780786838653"}]
     assert page.metadata["remediation"]["blocks"][0]["type"] == "figure"
 
 
@@ -561,16 +563,16 @@ def _codes_png(codes):
     return out.getvalue()
 
 
-async def test_drop_text_figures_covered_share_changes_which_figure_counts_as_containing_another():
+async def test_clean_figures_covered_share_changes_which_figure_counts_as_containing_another():
     figures = [("box", [0, 0, 300, 300], "pdf", "picture"), ("qr", [250, 250, 350, 350], "pdf", "picture")]
 
-    _, _, default = await _drop_text_figures("Body text", figures, {})
-    _, _, loose = await _drop_text_figures("Body text", figures, {}, covered_share=0.2)
+    _, _, default = await _clean_figures("Body text", figures, {})
+    _, _, loose = await _clean_figures("Body text", figures, {}, covered_share=0.2)
 
     assert (default, loose) == (["box", "qr"], ["qr"])
 
 
-async def _drop_text_figures(page_text, figures, crop_text, images=None, marker='<image id="{}"/>', mode="text", recovered=(), record=None, encoding="utf-8", with_source=True, min_share=None, covered_share=None):
+async def _clean_figures(page_text, figures, crop_text, images=None, marker='<image id="{}"/>', mode="text", recovered=(), record=None, encoding="utf-8", with_source=True, min_share=None, covered_share=None):
     page = KnowledgeItem(content=ByteContent.from_bytes(page_text.encode(encoding), content_type="text/markdown", content_encoding=encoding), metadata={"page": 1})
     items = [page]
     by_bytes = {}
@@ -580,6 +582,7 @@ async def _drop_text_figures(page_text, figures, crop_text, images=None, marker=
             metadata["figure_kind"] = {"kind": kind}
         if source == "pdf":
             metadata["source"] = "pdf"
+            metadata["bbox_unit"] = "pt"
         elif source == "nodpi":
             metadata["page_dimensions"] = {"width": 1200, "height": 1600}
         elif source != "bare":
@@ -612,14 +615,14 @@ async def _drop_text_figures(page_text, figures, crop_text, images=None, marker=
     ctx.ocr_factory = factory
     if recovered:
         page.metadata["recovered_figures"] = [str(item.id) for item in items[1:] if item.metadata["name"] in recovered]
-    agent = DropTextFiguresAgent(engine="fake", **({"min_share": min_share} if min_share is not None else {}), **({"covered_share": covered_share} if covered_share is not None else {}))
+    agent = CleanFiguresAgent(engine="fake", drop_kinds=["text_only"], **({"min_share": min_share} if min_share is not None else {}), **({"covered_share": covered_share} if covered_share is not None else {}))
     await agent.run(ctx)
     kept = [item.metadata["name"] for item in ctx.items if item.metadata.get("kind") == "image"]
     return page, ctx, kept
 
 
-async def test_drop_text_figures_keeps_the_smaller_of_two_overlapping_figures():
-    page, ctx, kept = await _drop_text_figures(
+async def test_clean_figures_keeps_the_smaller_of_two_overlapping_figures():
+    page, ctx, kept = await _clean_figures(
         "Body text",
         [("box", [0, 0, 300, 300], "pdf", "picture"), ("qr", [200, 200, 300, 300], "ocr", "picture")],
         {},
@@ -630,9 +633,9 @@ async def test_drop_text_figures_keeps_the_smaller_of_two_overlapping_figures():
     assert (await page.content.decode(ctx)).count("<image id=") == 1
 
 
-async def test_drop_text_figures_drops_a_figure_that_only_repeats_the_page_text():
+async def test_clean_figures_drops_a_figure_that_only_repeats_the_page_text():
     words = "Units of length begin with a lowercase letter"
-    page, ctx, kept = await _drop_text_figures(words + " except at the start.", [("banner", [0, 0, 100, 50], "pdf", "text_only")], {"banner": words})
+    page, ctx, kept = await _clean_figures(words + " except at the start.", [("banner", [0, 0, 100, 50], "pdf", "text_only")], {"banner": words})
 
     assert kept == []
     assert [r["reason"] for r in page.metadata["dropped_figures"]] == ["only repeats the page text"]
@@ -640,29 +643,29 @@ async def test_drop_text_figures_drops_a_figure_that_only_repeats_the_page_text(
     assert (await page.content.decode(ctx)).startswith(words)
 
 
-async def test_drop_text_figures_writes_a_text_only_figure_with_new_words_as_text():
-    page, ctx, kept = await _drop_text_figures("Plants make food.", [("box", [0, 0, 100, 700], "ocr", "text_only")], {"box": "# Root Stem Leaf Flower"})
+async def test_clean_figures_writes_a_text_only_figure_with_new_words_as_text():
+    page, ctx, kept = await _clean_figures("Plants make food.", [("box", [0, 0, 100, 700], "ocr", "text_only")], {"box": "# Root Stem Leaf Flower"})
 
     assert kept == []
     assert [r["reason"] for r in page.metadata["dropped_figures"]] == ["text on a decorative background, written as text"]
     assert (await page.content.decode(ctx)).strip() == "Plants make food.\n\n# Root Stem Leaf Flower"
 
 
-async def test_drop_text_figures_puts_the_text_of_a_recovered_banner_at_the_start_of_the_page():
-    page, ctx, kept = await _drop_text_figures("Plants make food.", [("banner", [100, 20, 300, 80], "pdf", "text_only")], {"banner": "# Chapter Title"})
+async def test_clean_figures_puts_the_text_of_a_recovered_banner_at_the_start_of_the_page():
+    page, ctx, kept = await _clean_figures("Plants make food.", [("banner", [100, 20, 300, 80], "pdf", "text_only")], {"banner": "# Chapter Title"})
 
     assert kept == []
     assert (await page.content.decode(ctx)).strip() == "# Chapter Title\n\nPlants make food."
 
 
-async def test_drop_text_figures_leaves_the_text_of_a_recovered_figure_low_on_the_page_at_the_end():
-    page, ctx, kept = await _drop_text_figures("Plants make food.", [("note", [100, 700, 300, 780], "pdf", "text_only")], {"note": "Root Stem Leaf Flower"})
+async def test_clean_figures_leaves_the_text_of_a_recovered_figure_low_on_the_page_at_the_end():
+    page, ctx, kept = await _clean_figures("Plants make food.", [("note", [100, 700, 300, 780], "pdf", "text_only")], {"note": "Root Stem Leaf Flower"})
 
     assert (await page.content.decode(ctx)).strip() == "Plants make food.\n\nRoot Stem Leaf Flower"
 
 
-async def test_drop_text_figures_writes_only_the_new_lines_of_a_banner_when_its_title_is_already_on_the_page():
-    page, ctx, kept = await _drop_text_figures("# Chapter Title\n\nBody text.", [("banner", [100, 20, 300, 80], "pdf", "text_only")], {"banner": "Unit\n\n7\n\n# Chapter Title"})
+async def test_clean_figures_writes_only_the_new_lines_of_a_banner_when_its_title_is_already_on_the_page():
+    page, ctx, kept = await _clean_figures("# Chapter Title\n\nBody text.", [("banner", [100, 20, 300, 80], "pdf", "text_only")], {"banner": "Unit\n\n7\n\n# Chapter Title"})
 
     content = await page.content.decode(ctx)
     assert kept == []
@@ -670,23 +673,23 @@ async def test_drop_text_figures_writes_only_the_new_lines_of_a_banner_when_its_
     assert content.strip().startswith("Unit\n\n7")
 
 
-async def test_drop_text_figures_ignores_an_image_reference_in_the_crop_text():
-    page, ctx, kept = await _drop_text_figures("Plants make food.", [("sketch", [0, 0, 100, 700], "ocr", "text_only")], {"sketch": "![img-0.jpeg](img-0.jpeg)"})
+async def test_clean_figures_ignores_an_image_reference_in_the_crop_text():
+    page, ctx, kept = await _clean_figures("Plants make food.", [("sketch", [0, 0, 100, 700], "ocr", "text_only")], {"sketch": "![img-0.jpeg](img-0.jpeg)"})
 
     assert kept == ["sketch"]
     assert page.metadata["dropped_figures"] == []
     assert "img-0" not in await page.content.decode(ctx)
 
 
-async def test_drop_text_figures_never_drops_or_converts_a_qr_code_the_model_called_text_only():
-    page, ctx, kept = await _drop_text_figures("Body text 0677CH05.", [("qr", [0, 0, 100, 100], "ocr", "text_only")], {"qr": "0677CH05"}, images={"qr": _codes_png([("QRCode", "https://example.org/a")])})
+async def test_clean_figures_never_drops_or_converts_a_qr_code_the_model_called_text_only():
+    page, ctx, kept = await _clean_figures("Body text 0677CH05.", [("qr", [0, 0, 100, 100], "ocr", "text_only")], {"qr": "0677CH05"}, images={"qr": _codes_png([("QRCode", "https://example.org/a")])})
 
     assert kept == ["qr"]
     assert page.metadata["dropped_figures"] == []
 
 
-async def test_drop_text_figures_keeps_a_picture_whose_labels_are_all_in_the_page_text():
-    page, ctx, kept = await _drop_text_figures(
+async def test_clean_figures_keeps_a_picture_whose_labels_are_all_in_the_page_text():
+    page, ctx, kept = await _clean_figures(
         "Deepa Anish Hardeep Padma Tasneem",
         [("children", [0, 0, 100, 700], "ocr", "picture")],
         {"children": "Deepa Anish Hardeep Padma Tasneem"},
@@ -696,29 +699,29 @@ async def test_drop_text_figures_keeps_a_picture_whose_labels_are_all_in_the_pag
     assert page.metadata["dropped_figures"] == []
 
 
-async def test_drop_text_figures_drops_a_recovered_picture_whose_words_the_page_text_already_has():
+async def test_clean_figures_drops_a_recovered_picture_whose_words_the_page_text_already_has():
     words = "Name Number Anish Padma Tasneem"
-    page, ctx, kept = await _drop_text_figures(words + " and more text.", [("table", [0, 300, 100, 400], "pdf", "picture")], {"table": words})
+    page, ctx, kept = await _clean_figures(words + " and more text.", [("table", [0, 300, 100, 400], "pdf", "picture")], {"table": words})
 
     assert kept == []
     assert [r["reason"] for r in page.metadata["dropped_figures"]] == ["only repeats the page text"]
 
 
-async def test_drop_text_figures_keeps_a_recovered_picture_with_words_the_page_text_does_not_have():
-    page, ctx, kept = await _drop_text_figures("Plants make food.", [("chart", [0, 300, 100, 400], "pdf", "picture")], {"chart": "Root Stem Leaf Flower"})
+async def test_clean_figures_keeps_a_recovered_picture_with_words_the_page_text_does_not_have():
+    page, ctx, kept = await _clean_figures("Plants make food.", [("chart", [0, 300, 100, 400], "pdf", "picture")], {"chart": "Root Stem Leaf Flower"})
 
     assert kept == ["chart"]
     assert page.metadata["dropped_figures"] == []
 
 
-async def test_drop_text_figures_drops_a_one_word_banner_that_is_a_heading_in_the_page_text():
-    page, ctx, kept = await _drop_text_figures("Keywords", [("banner", [0, 0, 100, 50], "pdf", "text_only")], {"banner": "Keywords"})
+async def test_clean_figures_drops_a_one_word_banner_that_is_a_heading_in_the_page_text():
+    page, ctx, kept = await _clean_figures("Keywords", [("banner", [0, 0, 100, 50], "pdf", "text_only")], {"banner": "Keywords"})
 
     assert kept == []
 
 
-async def test_drop_text_figures_writes_a_text_only_figure_as_text_when_only_some_words_repeat():
-    page, ctx, kept = await _drop_text_figures(
+async def test_clean_figures_writes_a_text_only_figure_as_text_when_only_some_words_repeat():
+    page, ctx, kept = await _clean_figures(
         "Units of length begin with a lowercase letter.",
         [("mixed", [0, 0, 100, 700], "ocr", "text_only")],
         {"mixed": "Units of length alpha beta gamma delta"},
@@ -797,15 +800,15 @@ async def test_parse_page_names_the_page_when_its_content_is_not_text():
         await ParsePageAgent().run(ctx)
 
 
-async def test_drop_text_figures_works_on_a_page_without_recovered_figures_and_keeps_an_unclassified_figure():
-    page, ctx, kept = await _drop_text_figures("Body text", [("plain", [0, 0, 100, 100], "ocr", None)], {"plain": "words the page does not have"})
+async def test_clean_figures_works_on_a_page_without_recovered_figures_and_keeps_an_unclassified_figure():
+    page, ctx, kept = await _clean_figures("Body text", [("plain", [0, 0, 100, 100], "ocr", None)], {"plain": "words the page does not have"})
 
     assert kept == ["plain"]
     assert "recovered_figures" not in page.metadata
 
 
-async def test_drop_text_figures_removes_a_marker_written_with_a_space():
-    page, ctx, kept = await _drop_text_figures(
+async def test_clean_figures_removes_a_marker_written_with_a_space():
+    page, ctx, kept = await _clean_figures(
         "Body text",
         [("box", [0, 0, 300, 300], "pdf", "picture"), ("qr", [200, 200, 300, 300], "ocr", "picture")],
         {},
@@ -816,14 +819,14 @@ async def test_drop_text_figures_removes_a_marker_written_with_a_space():
     assert dropped["id"] not in await page.content.decode(ctx)
 
 
-async def test_drop_text_figures_raises_when_the_ocr_gives_no_text_back_for_a_figure():
+async def test_clean_figures_raises_when_the_ocr_gives_no_text_back_for_a_figure():
     with pytest.raises(RuntimeError, match="no text"):
-        await _drop_text_figures("Body text", [("words", [0, 0, 100, 100], "ocr", "text_only")], {"words": "text"}, mode="skip")
+        await _clean_figures("Body text", [("words", [0, 0, 100, 100], "ocr", "text_only")], {"words": "text"}, mode="skip")
 
 
-async def test_drop_text_figures_names_a_figure_that_has_no_position():
+async def test_clean_figures_names_a_figure_that_has_no_position():
     with pytest.raises(RuntimeError, match="no bbox"):
-        await _drop_text_figures("Body text", [("di", None, "ocr", "picture")], {})
+        await _clean_figures("Body text", [("di", None, "ocr", "picture")], {})
 
 
 async def test_recover_figures_raises_when_a_page_has_no_source():
@@ -954,7 +957,7 @@ async def test_decode_codes_names_the_missing_build_page_step():
 
 def test_the_steps_that_replace_items_are_rejected_in_the_same_stage():
     with pytest.raises(ValueError, match="replace ctx.items"):
-        PipelineRunner({"one": [DropTextFiguresAgent(engine="x"), DecodeCodesAgent()]})
+        PipelineRunner({"one": [CleanFiguresAgent(engine="x"), DecodeCodesAgent()]})
 
 
 @pytest.fixture
@@ -980,7 +983,7 @@ async def test_page_steps_report_progress_and_counts(progress_calls):
 
 
 async def test_figure_steps_report_progress_and_counts(progress_calls):
-    page, ctx, kept = await _drop_text_figures("Body text", [("a", [0, 0, 100, 100], "ocr", "text_only")], {"a": "new words here"})
+    page, ctx, kept = await _clean_figures("Body text", [("a", [0, 0, 100, 100], "ocr", "text_only")], {"a": "new words here"})
     assert (1, 1) in progress_calls
 
     recovered_page, recovered_ctx, recovered = await _recover_figures([(50, 50, 250, 250)])
@@ -988,21 +991,21 @@ async def test_figure_steps_report_progress_and_counts(progress_calls):
     assert progress_calls[-1] == (1, 1)
 
 
-async def test_drop_text_figures_reads_the_crops_with_the_given_engine_as_markdown():
+async def test_clean_figures_reads_the_crops_with_the_given_engine_as_markdown():
     record = []
-    await _drop_text_figures("Body text", [("a", [0, 0, 100, 100], "ocr", "text_only")], {"a": "new words here"}, record=record)
+    await _clean_figures("Body text", [("a", [0, 0, 100, 100], "ocr", "text_only")], {"a": "new words here"}, record=record)
 
     assert record == [("fake", OcrOutputFormat.MARKDOWN)]
 
 
-async def test_drop_text_figures_keeps_a_text_only_figure_the_ocr_finds_no_words_in():
-    page, ctx, kept = await _drop_text_figures("Body text", [("blank", [0, 0, 100, 100], "ocr", "text_only")], {"blank": ""})
+async def test_clean_figures_keeps_a_text_only_figure_the_ocr_finds_no_words_in():
+    page, ctx, kept = await _clean_figures("Body text", [("blank", [0, 0, 100, 100], "ocr", "text_only")], {"blank": ""})
 
     assert kept == ["blank"]
 
 
-async def test_drop_text_figures_removes_only_the_dropped_figure_from_the_recovered_ones():
-    page, ctx, kept = await _drop_text_figures(
+async def test_clean_figures_removes_only_the_dropped_figure_from_the_recovered_ones():
+    page, ctx, kept = await _clean_figures(
         "Body text here",
         [("same", [0, 0, 100, 100], "pdf", "picture"), ("new", [300, 300, 400, 400], "pdf", "picture")],
         {"same": "body text", "new": "other words entirely"},
@@ -1053,9 +1056,9 @@ async def test_build_page_records_a_dropped_list_and_a_dropped_table_in_full():
 
 
 async def test_the_page_and_figure_steps_build_from_a_pipeline_file(tmp_path):
-    names = ["recover_figures", "drop_text_figures", "parse_page", "build_page", "decode_codes"]
+    names = ["recover_figures", "clean_figures", "parse_page", "place_by_layout", "build_page", "decode_codes"]
     config = tmp_path / "pages.yaml"
-    config.write_text("pipeline_id: pages\nsteps:\n" + "".join(f"  - agent: {name}\n" + ("    config:\n      engine: azure_mistral\n" if name == "drop_text_figures" else "") for name in names))
+    config.write_text("pipeline_id: pages\nsteps:\n" + "".join(f"  - agent: {name}\n" + ("    config:\n      engine: azure_mistral\n" if name == "clean_figures" else "") for name in names))
 
     runner = create_pipeline_from_config(config)
 
@@ -1118,8 +1121,8 @@ async def test_recover_figures_keeps_the_encoding_of_the_page(encoding):
     assert (await page.content.decode(ctx)).startswith("Body café")
 
 
-async def test_drop_text_figures_keeps_the_encoding_of_the_page():
-    page, ctx, kept = await _drop_text_figures("Body café", [("same", [0, 0, 100, 100], "ocr", "text_only")], {"same": "body"}, encoding="latin-1")
+async def test_clean_figures_keeps_the_encoding_of_the_page():
+    page, ctx, kept = await _clean_figures("Body café", [("same", [0, 0, 100, 100], "ocr", "text_only")], {"same": "body"}, encoding="latin-1")
 
     assert page.content.encoding == "latin-1"
     assert (await page.content.decode(ctx)).startswith("Body café")
@@ -1161,38 +1164,38 @@ async def test_decode_codes_stops_after_the_time_limit(monkeypatch):
         gate.set()
 
 
-async def test_drop_text_figures_stops_after_the_time_limit(monkeypatch):
+async def test_clean_figures_stops_after_the_time_limit(monkeypatch):
     gate = _block_barcode_reads(monkeypatch)
     try:
         with pytest.raises(RuntimeError, match="took more than"):
-            await _drop_text_figures("Body", [("slow", [0, 0, 100, 100], "ocr", "text_only")], {"slow": "x"})
+            await _clean_figures("Body", [("slow", [0, 0, 100, 100], "ocr", "text_only")], {"slow": "x"})
     finally:
         gate.set()
 
 
-async def test_drop_text_figures_names_a_page_without_a_source():
+async def test_clean_figures_names_a_page_without_a_source():
     with pytest.raises(RuntimeError, match="Page 1 .*has no source. Run ocr with keep_source first."):
-        await _drop_text_figures("Plants make food.", [("box", [0, 0, 100, 700], "pdf", "text_only")], {"box": "New words here"}, with_source=False)
+        await _clean_figures("Plants make food.", [("box", [0, 0, 100, 700], "pdf", "text_only")], {"box": "New words here"}, with_source=False)
 
 
-async def test_drop_text_figures_ignores_a_code_without_text(monkeypatch):
+async def test_clean_figures_ignores_a_code_without_text(monkeypatch):
     import zxingcpp
 
     empty = SimpleNamespace(format=zxingcpp.BarcodeFormat.QRCode, text="")
     monkeypatch.setattr(zxingcpp, "read_barcodes", lambda image: [empty])
-    page, ctx, kept = await _drop_text_figures("Plants make food.", [("box", [0, 0, 100, 700], "ocr", "text_only")], {"box": "# Root Stem Leaf Flower"})
+    page, ctx, kept = await _clean_figures("Plants make food.", [("box", [0, 0, 100, 700], "ocr", "text_only")], {"box": "# Root Stem Leaf Flower"})
 
     assert kept == []
     assert [r["reason"] for r in page.metadata["dropped_figures"]] == ["text on a decorative background, written as text"]
 
 
-async def test_drop_text_figures_raises_when_a_converted_figure_has_no_marker():
+async def test_clean_figures_raises_when_a_converted_figure_has_no_marker():
     with pytest.raises(RuntimeError, match="Page 1.*figure.*no marker"):
-        await _drop_text_figures("Plants make food.", [("box", [0, 0, 100, 700], "ocr", "text_only")], {"box": "Root Stem Leaf Flower"}, marker='<image id="other-{}"/>')
+        await _clean_figures("Plants make food.", [("box", [0, 0, 100, 700], "ocr", "text_only")], {"box": "Root Stem Leaf Flower"}, marker='<image id="other-{}"/>')
 
 
 async def test_build_page_flags_the_paragraph_written_from_a_converted_figure():
-    page, ctx, kept = await _drop_text_figures("Plants make food.", [("box", [0, 0, 100, 700], "ocr", "text_only")], {"box": "Root Stem Leaf Flower"})
+    page, ctx, kept = await _clean_figures("Plants make food.", [("box", [0, 0, 100, 700], "ocr", "text_only")], {"box": "Root Stem Leaf Flower"})
     await ParsePageAgent().run(ctx)
     page.metadata["decisions"] = [{"id": block["id"], "action": "keep"} for block in page.metadata["blocks"]]
 
@@ -1205,7 +1208,7 @@ async def test_build_page_flags_the_paragraph_written_from_a_converted_figure():
 
 def test_build_page_and_drop_text_figures_cannot_share_a_stage():
     with pytest.raises(ValueError, match="replace ctx.items"):
-        PipelineRunner({"one": [DropTextFiguresAgent(engine="x"), BuildPageAgent()]})
+        PipelineRunner({"one": [CleanFiguresAgent(engine="x"), BuildPageAgent()]})
 
 
 async def test_parse_page_names_a_text_item_with_no_page_number():
@@ -1251,7 +1254,7 @@ async def test_build_page_keeps_the_members_of_a_note_as_their_own_blocks():
 
 @pytest.mark.parametrize(
     ("markdown", "markers"),
-    [("(a) one\n(b) two", ["(a)", "(b)"]), ("a. one\nb. two", ["a.", "b."]), ("(i) one\n(ii) two", ["(i)", "(ii)"]), ("(क) एक\n(ख) दो", ["(क)", "(ख)"])],
+    [("(a) one\n(b) two", ["(a)", "(b)"]), ("a. one\nb. two", ["a.", "b."]), ("(i) one\n(ii) two", ["(i)", "(ii)"]), ("α. one\nβ. two", ["α.", "β."]), ("(क) एक\n(ख) दो", ["(क)", "(ख)"])],
 )
 async def test_build_page_reads_lettered_roman_and_native_script_lines_as_one_list(markdown, markers):
     metadata = await _build_page(markdown, [("b1", "keep", "")])
@@ -1305,8 +1308,8 @@ async def test_recover_figures_names_an_ocr_figure_without_source_or_page_size()
         await _recover_figures([(50, 50, 250, 250)], [(10, 10, 20, 20)], ocr_extra={"page_dimensions": None})
 
 
-async def test_drop_text_figures_min_share_changes_the_result():
-    page, ctx, kept = await _drop_text_figures(
+async def test_clean_figures_min_share_changes_the_result():
+    page, ctx, kept = await _clean_figures(
         "alpha beta gamma delta",
         [("mixed", [0, 0, 100, 700], "ocr", "text_only")],
         {"mixed": "alpha beta gamma xray"},
@@ -1314,7 +1317,7 @@ async def test_drop_text_figures_min_share_changes_the_result():
     )
     assert [r["reason"] for r in page.metadata["dropped_figures"]] == ["only repeats the page text"]
 
-    page, ctx, kept = await _drop_text_figures(
+    page, ctx, kept = await _clean_figures(
         "alpha beta gamma delta",
         [("mixed", [0, 0, 100, 700], "ocr", "text_only")],
         {"mixed": "alpha beta gamma xray"},
@@ -1336,7 +1339,7 @@ async def test_decode_codes_names_a_figure_with_no_parent_page():
         await DecodeCodesAgent().run(create_ctx([figure]))
 
 
-async def test_drop_text_figures_converts_figures_on_two_pages_separately():
+async def test_clean_figures_converts_figures_on_two_pages_separately():
     first_id, second_id = uuid.uuid4(), uuid.uuid4()
     page1 = KnowledgeItem(content=ByteContent.from_bytes(f'One.\n\n<image id="{first_id}"/>'.encode(), content_type="text/markdown"), metadata={"page": 1})
     page2 = KnowledgeItem(content=ByteContent.from_bytes(f'Two.\n\n<image id="{second_id}"/>'.encode(), content_type="text/markdown"), metadata={"page": 2})
@@ -1356,7 +1359,7 @@ async def test_drop_text_figures_converts_figures_on_two_pages_separately():
         return ocr
 
     ctx.ocr_factory = factory
-    await DropTextFiguresAgent(engine="fake").run(ctx)
+    await CleanFiguresAgent(engine="fake", drop_kinds=["text_only"]).run(ctx)
 
     assert (await page1.content.decode(ctx)).strip() == "One.\n\nAlpha Beta"
     assert (await page2.content.decode(ctx)).strip() == "Two.\n\nGamma Delta"
@@ -1375,14 +1378,14 @@ async def test_recover_figures_names_a_missing_page_width():
         await _recover_figures([(50, 50, 250, 250)], [(10, 10, 20, 20)], ocr_extra={"page_dimensions": {"dpi": 144}})
 
 
-async def test_drop_text_figures_names_a_missing_dpi():
+async def test_clean_figures_names_a_missing_dpi():
     with pytest.raises(RuntimeError, match=r"page_dimensions\.dpi"):
-        await _drop_text_figures("Body text", [("a", [0, 0, 100, 100], "nodpi", "picture"), ("b", [0, 0, 50, 50], "nodpi", "picture")], {})
+        await _clean_figures("Body text", [("a", [0, 0, 100, 100], "nodpi", "picture"), ("b", [0, 0, 50, 50], "nodpi", "picture")], {})
 
 
-async def test_drop_text_figures_names_an_ocr_figure_without_source_or_page_size():
+async def test_clean_figures_names_an_ocr_figure_without_source_or_page_size():
     with pytest.raises(RuntimeError, match="page_dimensions"):
-        await _drop_text_figures("Body text", [("a", [0, 0, 100, 100], "bare", "picture")], {})
+        await _clean_figures("Body text", [("a", [0, 0, 100, 100], "bare", "picture")], {})
 
 
 async def test_recover_figures_keeps_the_whole_box_of_an_image_that_runs_off_the_page():
@@ -1433,7 +1436,7 @@ async def test_recover_figures_writes_nothing_when_a_later_page_fails():
     assert len(ctx.items) == 2
 
 
-async def test_drop_text_figures_writes_nothing_when_a_later_page_fails():
+async def test_clean_figures_writes_nothing_when_a_later_page_fails():
     def page_with_figure(number, text):
         page = KnowledgeItem(content=ByteContent.from_bytes(text.encode(), content_type="text/markdown"), metadata={"page": number})
         figure = KnowledgeItem(
@@ -1458,7 +1461,7 @@ async def test_drop_text_figures_writes_nothing_when_a_later_page_fails():
     ctx.ocr_factory = factory
 
     with pytest.raises(RuntimeError, match="no marker"):
-        await DropTextFiguresAgent(engine="fake").run(ctx)
+        await CleanFiguresAgent(engine="fake", drop_kinds=["text_only"]).run(ctx)
 
     assert "dropped_figures" not in first.metadata
     assert str(first_figure.id) in await first.content.decode(ctx)
@@ -1570,39 +1573,39 @@ def _figure_block(block_id):
     return {"id": block_id, "type": "figure", "image_id": block_id}
 
 
-def test_place_table_figures_puts_a_figure_in_the_cell_its_centre_is_in():
+def test_place_by_layout_table_puts_a_figure_in_the_cell_its_centre_is_in():
     blocks = [_table_block(), _figure_block("f1"), _figure_block("f2")]
     boxes = {"f1": (300.0, 180.0, 360.0, 240.0), "f2": (300.0, 260.0, 360.0, 320.0)}
 
-    placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID], boxes)
+    placed, unmatched = PlaceByLayoutAgent._place_in_tables(blocks, [blocks[0]], [GRID], boxes)
 
-    assert placed == 2
+    assert (placed, unmatched) == (2, 0)
     assert [(b["table_of"], b["row"], b["col"]) for b in blocks[1:]] == [("b1", 1, 1), ("b1", 2, 1)]
 
 
-def test_place_table_figures_leaves_a_figure_outside_the_table_alone():
+def test_place_by_layout_table_leaves_a_figure_outside_the_table_alone():
     blocks = [_table_block(), _figure_block("f1")]
 
-    placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID], {"f1": (10.0, 10.0, 50.0, 50.0)})
+    placed, unmatched = PlaceByLayoutAgent._place_in_tables(blocks, [blocks[0]], [GRID], {"f1": (10.0, 10.0, 50.0, 50.0)})
 
-    assert placed == 0
+    assert (placed, unmatched) == (0, 0)
     assert "table_of" not in blocks[1] or blocks[1]["table_of"] == ""
 
 
-def test_place_table_figures_does_not_guess_when_the_grid_has_a_different_number_of_rows():
+def test_place_by_layout_table_does_not_guess_when_the_grid_has_a_different_number_of_rows():
     blocks = [_table_block(rows=(("spade", ""), ("rake", ""))), _figure_block("f1")]
 
-    placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID], {"f1": (300.0, 210.0, 360.0, 290.0)})
+    placed, unmatched = PlaceByLayoutAgent._place_in_tables(blocks, [blocks[0]], [GRID], {"f1": (300.0, 210.0, 360.0, 290.0)})
 
-    assert placed == 0
+    assert (placed, unmatched) == (0, 1)
 
 
-def test_place_table_figures_does_not_guess_between_two_equal_grids():
+def test_place_by_layout_table_does_not_guess_between_two_equal_grids():
     blocks = [_table_block(), _figure_block("f1")]
 
-    placed = PlaceTableFiguresAgent._place(blocks, [blocks[0]], [GRID, GRID], {"f1": (300.0, 210.0, 360.0, 290.0)})
+    placed, unmatched = PlaceByLayoutAgent._place_in_tables(blocks, [blocks[0]], [GRID, GRID], {"f1": (300.0, 210.0, 360.0, 290.0)})
 
-    assert placed == 0
+    assert (placed, unmatched) == (0, 1)
 
 
 def test_table_grids_reads_the_ruled_rows_and_columns_of_a_pdf_table():
@@ -1644,7 +1647,7 @@ def _placed_figure(block_id, image_id):
 def _place_figures(lines, blocks, boxes):
     with Pdf.open(_text_pdf(lines)) as pdf:
         source = pdf.page(0).word_boxes()
-    return PlaceFiguresAgent._place(blocks, source, boxes)[0]
+    return PlaceByLayoutAgent._place_between(blocks, source, boxes)[0]
 
 
 def test_xy_order_reads_the_left_column_before_the_right_and_a_full_width_title_first():
@@ -1653,7 +1656,7 @@ def test_xy_order_reads_the_left_column_before_the_right_and_a_full_width_title_
     assert xy_order(boxes) == [0, 2, 1, 3]
 
 
-def test_place_figures_puts_a_figure_beside_item_one_before_item_two():
+def test_place_by_layout_puts_a_figure_beside_item_one_before_item_two():
     lines = [(50, 100, "first item about plants"), (50, 300, "second item about animals")]
     blocks = [_placed_text("b1", "first item about plants"), _placed_text("b2", "second item about animals"), _placed_figure("b3", "img")]
 
@@ -1662,7 +1665,7 @@ def test_place_figures_puts_a_figure_beside_item_one_before_item_two():
     assert [block["id"] for block in placed] == ["b1", "b3", "b2"]
 
 
-def test_place_figures_puts_a_figure_above_every_text_block_first():
+def test_place_by_layout_puts_a_figure_above_every_text_block_first():
     lines = [(50, 300, "first item about plants")]
     blocks = [_placed_text("b1", "first item about plants"), _placed_figure("b2", "img")]
 
@@ -1671,7 +1674,7 @@ def test_place_figures_puts_a_figure_above_every_text_block_first():
     assert [block["id"] for block in placed] == ["b2", "b1"]
 
 
-def test_place_figures_keeps_an_ordered_page_and_the_text_bytes_unchanged():
+def test_place_by_layout_keeps_an_ordered_page_and_the_text_bytes_unchanged():
     lines = [(50, 100, "alpha beta gamma delta"), (50, 400, "epsilon zeta eta theta")]
     blocks = [_placed_text("b1", "alpha beta gamma delta"), _placed_figure("b2", "img"), _placed_text("b3", "epsilon zeta eta theta")]
 
@@ -1680,7 +1683,7 @@ def test_place_figures_keeps_an_ordered_page_and_the_text_bytes_unchanged():
     assert [(block["id"], block["text"]) for block in placed] == [(block["id"], block["text"]) for block in blocks]
 
 
-def test_place_figures_flags_a_figure_placed_before_a_text_block_the_pdf_cannot_locate():
+def test_place_by_layout_flags_a_figure_placed_before_a_text_block_the_pdf_cannot_locate():
     lines = [(50, 100, "alpha beta gamma delta")]
     blocks = [_placed_text("b1", "alpha beta gamma delta"), _placed_text("b2", "zzz qqq www"), _placed_figure("b3", "img")]
 
@@ -1691,6 +1694,78 @@ def test_place_figures_flags_a_figure_placed_before_a_text_block_the_pdf_cannot_
     assert "check its place" in figure["order_note"]
 
 
-def test_place_figures_raises_for_a_figure_block_with_no_image_box():
+def test_place_by_layout_raises_for_a_figure_block_with_no_image_box():
     with pytest.raises(RuntimeError, match="not an item of the page"):
         _place_figures([(50, 100, "alpha beta gamma")], [_placed_text("b1", "alpha beta gamma"), _placed_figure("b2", "missing")], {})
+
+
+def test_place_by_layout_leaves_the_ocr_order_and_flags_a_figure_when_the_pdf_has_no_text_layer():
+    blocks = [_placed_text("b1", "alpha beta gamma"), _placed_figure("b2", "img")]
+
+    placed, moved, located = PlaceByLayoutAgent._place_between(blocks, [], {"img": (50, 20, 300, 200)})
+
+    assert ([block["id"] for block in placed], moved, located) == (["b1", "b2"], 0, 0)
+    assert "no text layer" in placed[1]["order_note"]
+
+
+def _layout_ctx(blocks, source=None):
+    page = KnowledgeItem(
+        content=ByteContent.from_bytes(b"# t", content_type="text/markdown"),
+        source=ByteContent.from_bytes(source or _text_pdf([(50, 100, "alpha beta gamma")]), content_type="application/pdf"),
+        metadata={"page": 1, **({"blocks": blocks} if blocks is not None else {})},
+    )
+    figure = KnowledgeItem(
+        id=uuid.uuid4(),
+        content=ByteContent.from_bytes(b"png", content_type="image/png"),
+        metadata={"kind": "image", "page": 1, "parent_id": str(page.id), "bbox": [50, 200, 300, 350], "bbox_unit": "pt", "source": "pdf"},
+    )
+    return create_ctx([page, figure]), figure
+
+
+async def test_place_by_layout_reports_what_it_placed_and_located():
+    ctx, figure = _layout_ctx(None)
+    ctx.items[0].metadata["blocks"] = [_placed_text("b1", "alpha beta gamma"), _placed_figure("b2", str(figure.id))]
+
+    result = await PlaceByLayoutAgent().run(ctx)
+
+    assert result.metadata == {"placed": 0, "moved": 0, "unmatched_tables": 0, "located": 1}
+
+
+async def test_place_by_layout_asks_for_parse_page_when_a_page_has_no_blocks():
+    ctx, _ = _layout_ctx(None)
+
+    with pytest.raises(RuntimeError, match=r"Page 1 .* has no blocks. Run parse_page first."):
+        await PlaceByLayoutAgent().run(ctx)
+
+
+async def test_place_by_layout_reads_the_blocks_from_the_configured_key():
+    ctx, figure = _layout_ctx(None)
+    ctx.items[0].metadata["page_blocks"] = [_placed_text("b1", "alpha beta gamma"), _placed_figure("b2", str(figure.id))]
+
+    result = await PlaceByLayoutAgent(blocks_key="page_blocks").run(ctx)
+
+    assert result.metadata["located"] == 1
+
+
+async def test_place_by_layout_names_the_page_when_a_block_is_not_a_page_block():
+    ctx, _ = _layout_ctx([{"id": "b1"}])
+
+    with pytest.raises(ValueError, match=r"Page 1 .* not a page block"):
+        await PlaceByLayoutAgent().run(ctx)
+
+
+async def test_place_by_layout_names_the_step_and_page_when_the_source_is_not_a_pdf():
+    ctx, figure = _layout_ctx(None, source=b"not a pdf")
+    ctx.items[0].metadata["blocks"] = [_placed_text("b1", "alpha beta gamma"), _placed_figure("b2", str(figure.id))]
+
+    with pytest.raises(ValueError, match=r"place_by_layout, page 1 .*damaged"):
+        await PlaceByLayoutAgent().run(ctx)
+
+
+async def test_parse_page_reads_the_list_label_pattern_from_its_config():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"Step 1 one\n\nStep 2 two", content_type="text/markdown"), metadata={"page": 1})
+    ctx = create_ctx([page])
+
+    await ParsePageAgent(label_pattern=r"Step \d+").run(ctx)
+
+    assert [(block["type"], block["markers"]) for block in page.metadata["blocks"]] == [("list", ["Step 1"]), ("list", ["Step 2"])]

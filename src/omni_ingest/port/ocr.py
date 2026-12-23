@@ -7,6 +7,7 @@ import base64
 import hashlib
 import io
 import logging
+import re
 import zipfile
 from collections.abc import AsyncIterator
 from string import Template
@@ -28,11 +29,21 @@ from sarvamai import SarvamAI
 from omni_ingest.parser import read_resources
 
 from ..core.config import settings
-from ..core.content import image_marker
 from ..core.model import AgentMixin, ByteContent
 from ..core.ocr import Figure, Ocr, OcrBuilderParams, OcrFactory, OcrOutputFormat, simple
 
 logger = logging.getLogger(__name__)
+
+IMAGE_MARKER = re.compile(r'<image id="([^"]+)"\s*/>')
+
+
+def image_marker(figure_id: object) -> str:
+    return f'<image id="{figure_id}"/>'
+
+
+def replace_marker(text: str, figure_id: object, replacement: str = "") -> str:
+    return re.sub(rf'<image id="{re.escape(str(figure_id))}"\s*/>', lambda _: replacement, text)
+
 
 
 class _DefaultAgentMixin(BaseModel, AgentMixin):

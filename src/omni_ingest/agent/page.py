@@ -6,20 +6,18 @@ import re
 from collections import Counter
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
 from ..core.content import page_items, page_text
 from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
+from ..port.ocr import IMAGE_MARKER
 
 HEADING = re.compile(r"(#{1,6})\s+(.+)")
-MARKER = re.compile(r'<image id="([^"]+)"\s*/>')
-LABEL = r"\(?(?:\d{1,3}|[A-Za-z]|[ivxIVX]{1,4}|[क-ह])[.)]"
-BULLET = "-*+•"
-LIST_ITEM = re.compile(rf"([{BULLET}]|{LABEL})\s+(\S.*)")
-LABEL_ONLY = re.compile(LABEL)
+LABEL = r"\(?(?:\d+|[^\W\d_]|[ivxIVX]{2,4})[.)]"
+BULLET = "-*+•◦▪●■–"
 SEPARATOR_CELL = re.compile(r":?-+:?")
 
 
@@ -87,7 +85,11 @@ class BlockDecision(BaseModel):
 
 
 class ParsePageAgent(BaseModel, Step):
+    label_pattern: str = Field(default=LABEL, description="Regular expression for a printed list label, such as 1. or (a)")
+    bullets: str = Field(default=BULLET, description="Characters that start a bulleted list item")
+
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
+        list_item = re.compile(rf"([{re.escape(self.bullets)}]|{self.label_pattern})\s+(\S.*)")
         pages = page_items(ctx)
         parsed = []
         ctx.progress(0, len(pages), "parsing pages")
@@ -99,7 +101,7 @@ class ParsePageAgent(BaseModel, Step):
                 line = raw.strip()
                 if not line:
                     fresh = True
-                elif HEADING.fullmatch(line) or MARKER.fullmatch(line):
+                elif HEADING.fullmatch(line) or IMAGE_MARKER.fullmatch(line):
                     groups.append([line])
                     indents.append([0])
                     fresh = True
@@ -126,13 +128,13 @@ class ParsePageAgent(BaseModel, Step):
                 }
                 if heading := HEADING.fullmatch(lines[0]):
                     block.update(type="heading", level=len(heading[1]), text=heading[2])
-                elif marker := MARKER.fullmatch(lines[0]):
+                elif marker := IMAGE_MARKER.fullmatch(lines[0]):
                     block.update(type="figure", text="", image_id=marker[1])
                 elif all(line.startswith("|") for line in lines):
                     cells = [[cell.strip() for cell in line.strip("|").split("|")] for line in lines]
                     separator = [row for row in cells[1:2] if all(SEPARATOR_CELL.fullmatch(cell) for cell in row)]
                     block.update(type="table", text="", header=cells[0], rows=cells[1 + len(separator) :])
-                elif all(line_matches := [LIST_ITEM.match(line) for line in lines]):
+                elif all(line_matches := [list_item.match(line) for line in lines]):
                     parts = [part for part in line_matches if part is not None]
                     levels: list[int] = []
                     depths: list[int] = []
@@ -153,8 +155,11 @@ class ParsePageAgent(BaseModel, Step):
 
 class BuildPageAgent(BaseModel, Step):
     replaces_items: ClassVar[bool] = True
+    label_pattern: str = Field(default=LABEL, description="Regular expression for a printed list label, such as 1. or (a)")
+    bullets: str = Field(default=BULLET, description="Characters that start a bulleted list item")
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
+        label_only = re.compile(self.label_pattern)
         pages = page_items(ctx)
         counts = {"kept": 0, "removed": 0}
         commits = []
@@ -238,9 +243,9 @@ class BuildPageAgent(BaseModel, Step):
                     continue
                 label_reasons = []
                 if block["type"] == "list":
-                    printed = [marker if marker not in BULLET else "" for marker in block["markers"]]
+                    printed = [marker if marker not in self.bullets else "" for marker in block["markers"]]
                     item_labels = [list_labels.get(f"{block['id']}.{index}", label) for index, label in enumerate(printed)]
-                    item_labels = [label if LABEL_ONLY.fullmatch(label) else "" for label in item_labels]
+                    item_labels = [label if label_only.fullmatch(label) else "" for label in item_labels]
                     if item_labels != printed:
                         label_reasons.append("list labels read from the page differ from the OCR numbering")
                     block = {
@@ -269,7 +274,7 @@ class BuildPageAgent(BaseModel, Step):
                         "review_reason": "; ".join(reasons),
                     }
                 )
-            markers = Counter(MARKER.findall(text))
+            markers = Counter(IMAGE_MARKER.findall(text))
             dropped_ids = {block["image_id"] for block in blocks if block["type"] == "figure" and decisions_by_id[block["id"]].action == "drop"}
             figures = Counter(block["image_id"] for block in kept if block["type"] == "figure") + Counter(dropped_ids)
             if markers != figures:

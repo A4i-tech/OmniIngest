@@ -9,10 +9,11 @@ import math
 import re
 import string
 import uuid
-from typing import TYPE_CHECKING, ClassVar
+from collections.abc import Callable
+from typing import TYPE_CHECKING, ClassVar, TypeVar
 
 from PIL import Image
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import BaseModel, Field, PositiveInt, ValidationError
 
 if TYPE_CHECKING:
     import zxingcpp
@@ -20,13 +21,15 @@ if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
 from ..core.config import settings
-from ..core.content import image_marker, markdown_content, page_items, page_text, replace_marker
+from ..core.content import markdown_content, page_items, page_text
 from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import OcrBuilderParams, OcrOutputFormat
 from ..pdf import PDFIUM, Pdf, Rect, area, intersect, visible_regions
-from .page import page_source
+from ..port.ocr import image_marker, replace_marker
+from .page import PageBlock, page_source
 
 DPI = 240
+T = TypeVar("T")
 COVERED_SHARE = 0.5
 logger = logging.getLogger(__name__)
 CODE_READ_TIMEOUT = 30
@@ -46,7 +49,7 @@ def _points(figure: KnowledgeItem, page_width: float | None = None) -> Rect:
     if not bbox:
         raise RuntimeError(f"{where} has no bbox. This step needs an OCR engine that returns figure positions.")
     x0, y0, x1, y1 = bbox
-    if figure.metadata.get("source") == "pdf":
+    if figure.metadata.get("bbox_unit") == "pt":
         return (x0, y0, x1, y1)
     key = "width" if page_width else "dpi"
     dimensions = figure.metadata.get("page_dimensions") or {}
@@ -58,6 +61,13 @@ def _points(figure: KnowledgeItem, page_width: float | None = None) -> Rect:
 
 def _figures_of(ctx: IngestionContext[ResolvedResource], page: KnowledgeItem) -> list[KnowledgeItem]:
     return [item for item in ctx.items if item.metadata.get("kind") == "image" and item.metadata.get("parent_id") == str(page.id)]
+
+
+async def _read_pdf(ctx: IngestionContext[ResolvedResource], page: KnowledgeItem, step: str, read: Callable[..., T], *args: object) -> T:
+    try:
+        return await asyncio.get_running_loop().run_in_executor(PDFIUM, read, await page_source(page).read(ctx), *args)
+    except ValueError as e:
+        raise ValueError(f"{step}, page {page.metadata['page']} ({page.id}): {e}") from e
 
 
 def _recover(data: bytes, figures: list[KnowledgeItem], covered_share: float) -> list[tuple[Rect, bytes]]:
@@ -96,15 +106,13 @@ def _repeats_less(part: str, page_words: set[str], min_share: float) -> bool:
     return bool(found) and sum(word in page_words for word in found) < min_share * len(found)
 
 
+def _top_of_page(data: bytes) -> float:
+    with Pdf.open(data) as pdf:
+        return TOP_SHARE * pdf.page(0).rect[3]
+
+
 async def _starts_page(ctx: IngestionContext[ResolvedResource], page: KnowledgeItem, figure: KnowledgeItem) -> bool:
-    source = page_source(page)
-    top = float(figure.metadata["bbox"][1])
-
-    def starts_page_in_pdf(data: bytes) -> bool:
-        with Pdf.open(data) as pdf:
-            return top < TOP_SHARE * pdf.page(0).rect[3]
-
-    return await asyncio.get_running_loop().run_in_executor(PDFIUM, starts_page_in_pdf, await source.read(ctx))
+    return float(figure.metadata["bbox"][1]) < await _read_pdf(ctx, page, "clean_figures", _top_of_page)
 
 
 class RecoverFiguresAgent(BaseModel, Step):
@@ -116,7 +124,7 @@ class RecoverFiguresAgent(BaseModel, Step):
         updates = []
         ctx.progress(0, len(pages), "recovering figures")
         for done, page in enumerate(pages, 1):
-            found = await asyncio.get_running_loop().run_in_executor(PDFIUM, _recover, await page_source(page).read(ctx), _figures_of(ctx, page), self.covered_share)
+            found = await _read_pdf(ctx, page, "recover_figures", _recover, _figures_of(ctx, page), self.covered_share)
             recovered = []
             for box, png in found:
                 figure_id = uuid.uuid4()
@@ -126,7 +134,7 @@ class RecoverFiguresAgent(BaseModel, Step):
                         content=ByteContent.from_bytes(png, content_type="image/png", content_encoding="binary"),
                         tenant_id=page.tenant_id,
                         source_uri=page.source_uri,
-                        metadata={"kind": "image", "parent_id": str(page.id), "page": page.metadata["page"], "bbox": [round(v, 3) for v in box], "source": "pdf"},
+                        metadata={"kind": "image", "parent_id": str(page.id), "page": page.metadata["page"], "bbox": [round(v, 3) for v in box], "bbox_unit": "pt", "source": "pdf"},
                     )
                 )
                 recovered.append(str(figure_id))
@@ -141,23 +149,11 @@ class RecoverFiguresAgent(BaseModel, Step):
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"recovered": len(added)})
 
 
-def _grids(data: bytes) -> tuple[list[tuple[Rect, list[float], list[float]]], float]:
-    with Pdf.open(data) as pdf:
-        pdf_page = pdf.page(0)
-        return pdf_page.table_grids(), pdf_page.rect[2]
-
-
 def _band(edges: list[float], position: float) -> int | None:
     return next((i for i, (low, high) in enumerate(zip(edges, edges[1:], strict=False)) if low <= position < high), None)
 
 
 WORD = re.compile(r"\w+")
-
-
-def _words_of(data: bytes) -> tuple[list[tuple[str, Rect]], float]:
-    with Pdf.open(data) as pdf:
-        pdf_page = pdf.page(0)
-        return pdf_page.word_boxes(), pdf_page.rect[2]
 
 
 def _locate(strings: list[str], source: list[tuple[str, Rect]]) -> Rect | None:
@@ -196,28 +192,80 @@ def xy_order(items: list[tuple[int, Rect]]) -> list[int]:
     return [index for index, _ in sorted(items, key=lambda entry: (entry[1][1], entry[1][0]))]
 
 
-class PlaceFiguresAgent(BaseModel, Step):
+def _layout(data: bytes, grids: bool, words: bool) -> tuple[list[tuple[Rect, list[float], list[float]]], list[tuple[str, Rect]], float]:
+    with Pdf.open(data) as pdf:
+        pdf_page = pdf.page(0)
+        return (pdf_page.table_grids() if grids else []), (pdf_page.word_boxes() if words else []), pdf_page.rect[2]
+
+
+class PlaceByLayoutAgent(BaseModel, Step):
+    blocks_key: str = Field(default="blocks", description="Metadata key of the page blocks that `parse_page` wrote")
+
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
-        moved = 0
+        counts = {"placed": 0, "moved": 0, "unmatched_tables": 0, "located": 0}
         ctx.progress(0, len(pages), "placing figures")
         for done, page in enumerate(pages, 1):
-            blocks = page.metadata.get("blocks") or []
+            where = f"Page {page.metadata['page']} ({page.id})"
+            if self.blocks_key not in page.metadata:
+                raise RuntimeError(f"{where} has no {self.blocks_key}. Run parse_page first.")
+            blocks = page.metadata[self.blocks_key]
+            try:
+                for block in blocks:
+                    PageBlock.model_validate(block)
+            except ValidationError as e:
+                raise ValueError(f"{where}: {self.blocks_key} holds a block that is not a page block: {e}") from e
+            tables = [block for block in blocks if block["type"] == "table"]
             figures = _figures_of(ctx, page)
-            if any(block["type"] == "figure" and not block.get("table_of") for block in blocks):
-                source, width = await asyncio.get_running_loop().run_in_executor(PDFIUM, _words_of, await page_source(page).read(ctx))
-                page.metadata["blocks"], count = self._place(blocks, source, {str(figure.id): _points(figure, width) for figure in figures})
-                moved += count
+            if figures and any(block["type"] == "figure" for block in blocks):
+                grids, source, width = await _read_pdf(ctx, page, "place_by_layout", _layout, bool(tables), True)
+                boxes = {str(figure.id): _points(figure, width) for figure in figures}
+                placed, unmatched = self._place_in_tables(blocks, tables, grids, boxes)
+                page.metadata[self.blocks_key], moved, located = self._place_between(blocks, source, boxes)
+                counts["placed"] += placed
+                counts["unmatched_tables"] += unmatched
+                counts["moved"] += moved
+                counts["located"] += located
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
-        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"moved": moved})
+        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata=counts)
 
     @staticmethod
-    def _place(blocks: list[dict], source: list[tuple[str, Rect]], boxes: dict[str, Rect]) -> tuple[list[dict], int]:
+    def _place_in_tables(blocks: list[dict], tables: list[dict], grids: list[tuple[Rect, list[float], list[float]]], boxes: dict[str, Rect]) -> tuple[int, int]:
+        free = list(grids)
+        placed = unmatched = 0
+        for table in tables:
+            rows = len(table["rows"]) + bool(table["header"])
+            columns = max([len(table["header"]), *(len(row) for row in table["rows"])])
+            matching = [grid for grid in free if len(grid[1]) - 1 == rows and len(grid[2]) - 1 >= columns]
+            if len(matching) != 1:
+                unmatched += 1
+                continue
+            free.remove(matching[0])
+            (x0, y0, x1, y1), row_edges, column_edges = matching[0]
+            for block in blocks:
+                box = boxes.get(block["image_id"]) if block["type"] == "figure" else None
+                if box is None:
+                    continue
+                centre_x, centre_y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+                row, column = _band(row_edges, centre_y), _band(column_edges, centre_x)
+                if x0 <= centre_x <= x1 and y0 <= centre_y <= y1 and row is not None and column is not None and column < columns:
+                    block.update(table_of=table["id"], row=row, col=column)
+                    placed += 1
+        return placed, unmatched
+
+    @staticmethod
+    def _place_between(blocks: list[dict], source: list[tuple[str, Rect]], boxes: dict[str, Rect]) -> tuple[list[dict], int, int]:
         figures = [block for block in blocks if block["type"] == "figure" and not block.get("table_of")]
+        if not figures:
+            return blocks, 0, 0
         located = {}
         for block in blocks:
             if block["type"] != "figure" and (box := _locate([block["text"], *block["items"], *block["header"], *(cell for row in block["rows"] for cell in row)], source)):
                 located[block["id"]] = box
+        if not located:
+            for figure in figures:
+                figure["order_note"] = "the PDF has no text layer to place this figure by, it stays where the OCR put it, check its place"
+            return blocks, 0, 0
         for figure in figures:
             if figure["image_id"] not in boxes:
                 raise RuntimeError(f"Figure block {figure['id']} names image {figure['image_id']!r}, which is not an item of the page")
@@ -238,54 +286,21 @@ class PlaceFiguresAgent(BaseModel, Step):
                 if following is not None and following["id"] not in located:
                     figure["order_note"] = "figure placed after the last text block the PDF could locate, check its place"
                 result.append(figure)
-        return result, sum(1 for before, after_ in zip(blocks, result, strict=True) if before["id"] != after_["id"])
+        return result, sum(1 for before, after_ in zip(blocks, result, strict=True) if before["id"] != after_["id"]), len(located)
 
 
-class PlaceTableFiguresAgent(BaseModel, Step):
-    async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
-        pages = page_items(ctx)
-        placed = 0
-        ctx.progress(0, len(pages), "placing table figures")
-        for done, page in enumerate(pages, 1):
-            blocks = page.metadata.get("blocks") or []
-            tables = [block for block in blocks if block["type"] == "table"]
-            figures = _figures_of(ctx, page)
-            if tables and figures:
-                grids, width = await asyncio.get_running_loop().run_in_executor(PDFIUM, _grids, await page_source(page).read(ctx))
-                placed += self._place(blocks, tables, grids, {str(figure.id): _points(figure, width) for figure in figures})
-            ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
-        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"placed": placed})
-
-    @staticmethod
-    def _place(blocks: list[dict], tables: list[dict], grids: list[tuple[Rect, list[float], list[float]]], boxes: dict[str, Rect]) -> int:
-        free = list(grids)
-        placed = 0
-        for table in tables:
-            rows = len(table["rows"]) + bool(table["header"])
-            columns = max([len(table["header"]), *(len(row) for row in table["rows"])])
-            matching = [grid for grid in free if len(grid[1]) - 1 == rows and len(grid[2]) - 1 >= columns]
-            if len(matching) != 1:
-                continue
-            free.remove(matching[0])
-            (x0, y0, x1, y1), row_edges, column_edges = matching[0]
-            for block in blocks:
-                box = boxes.get(block["image_id"]) if block["type"] == "figure" else None
-                if box is None:
-                    continue
-                centre_x, centre_y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
-                row, column = _band(row_edges, centre_y), _band(column_edges, centre_x)
-                if x0 <= centre_x <= x1 and y0 <= centre_y <= y1 and row is not None and column is not None and column < columns:
-                    block.update(table_of=table["id"], row=row, col=column)
-                    placed += 1
-        return placed
-
-
-class DropTextFiguresAgent(BaseModel, Step):
+class CleanFiguresAgent(BaseModel, Step):
     replaces_items: ClassVar[bool] = True
     engine: str = Field(default=settings.default_ocr_engine, description="OCR engine name")
     concurrency: PositiveInt = Field(default=4, description="Maximum number of figures OCR'd concurrently")
     min_share: float = Field(default=0.7, description="Minimum share of a paragraph's words already on the page to drop it")
     covered_share: float = Field(default=COVERED_SHARE, description="Share of a smaller figure that a bigger figure must contain to drop the bigger one")
+    drop_kinds: list[str] = Field(default_factory=list, description="Kinds of figure that hold only printed words, so their text is written into the page and the picture is dropped")
+    kind_key: str = Field(default="figure_kind", description="Metadata key of the figure classification, an object with a `kind` string")
+    skip_code_figures: bool = Field(default=True, description="Leave a figure that holds a QR code or barcode alone. Reading the codes needs the `codes` extra")
+
+    def _kind(self, figure: KnowledgeItem) -> str | None:
+        return (figure.metadata.get(self.kind_key) or {}).get("kind")
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
@@ -304,8 +319,8 @@ class DropTextFiguresAgent(BaseModel, Step):
             for page in pages
             for item in _figures_of(ctx, page)
             if item.id not in dropped
-            and ((item.metadata.get("figure_kind") or {}).get("kind") == "text_only" or item.metadata.get("source") == "pdf")
-            and not (await _read_codes_of(ctx, item))[1]
+            and (self._kind(item) in self.drop_kinds or item.metadata.get("source") == "pdf")
+            and not (self.skip_code_figures and (await _read_codes_of(ctx, item))[1])
         ]
         by_content = {id(item.content): (page, item) for page, item in remaining}
         if len(by_content) != len(remaining):
@@ -328,7 +343,7 @@ class DropTextFiguresAgent(BaseModel, Step):
             new_parts = [part.strip() for part in re.split(r"\n\s*\n", crop_text) if _repeats_less(part, page_words[page.id], self.min_share)]
             if crop and not new_parts:
                 dropped[item.id] = (page, "only repeats the page text")
-            elif crop and (item.metadata.get("figure_kind") or {}).get("kind") == "text_only":
+            elif crop and self._kind(item) in self.drop_kinds:
                 dropped[item.id] = (page, "text on a decorative background, written as text")
                 converted[item.id] = (item, "\n\n".join(new_parts))
             ctx.progress(len(read), len(remaining), f"figure {len(read)}/{len(remaining)}")
@@ -372,10 +387,23 @@ def _link(label: str, url: str) -> str:
     return f"[{(label or url).replace('[', chr(92) + '[').replace(']', chr(92) + ']')}]({target})"
 
 
+class CodeLabel(BaseModel):
+    format: str = Field(description="Barcode format name, such as EAN13")
+    match: str = Field(default="", description="Regular expression that the decoded text must match")
+    template: str = Field(description="Alt text for the code, with {text} and {format}")
+
+
 class DecodeCodesAgent(BaseModel, Step):
     """Replace a figure that holds only QR codes with their links as text, and use other codes as figure alt text. Needs the `codes` extra."""
 
     replaces_items: ClassVar[bool] = True
+    labels: list[CodeLabel] = Field(default_factory=list, description="Alt text templates for decoded codes that are not QR codes. A code that matches none reads `<format>: <text>`")
+    kind_key: str = Field(default="figure_kind", description="Metadata key of the figure classification, an object with a `kind` string")
+    code_kind: str = Field(default="code", description="Figure kind that a QR code or barcode is classified as. Such a figure with no readable code is flagged for review")
+
+    def _label(self, code: zxingcpp.Result) -> str:
+        label = next((entry for entry in self.labels if entry.format == code.format.name and re.search(entry.match, code.text)), None)
+        return (label.template if label else "{format}: {text}").format(text=code.text, format=code.format.name)
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = {str(item.id): item for item in page_items(ctx)}
@@ -384,6 +412,8 @@ class DecodeCodesAgent(BaseModel, Step):
         ctx.progress(0, len(figures), "reading codes")
         for done, item in enumerate(figures, 1):
             image, codes = await _read_codes_of(ctx, item)
+            if codes:
+                item.metadata["codes"] = [{"format": code.format.name, "text": code.text} for code in codes]
             decoded.append((item, image, codes))
             ctx.progress(done, len(figures), f"figure {done}/{len(figures)}")
         if decoded:
@@ -436,15 +466,10 @@ class DecodeCodesAgent(BaseModel, Step):
                     continue
             lines = []
             for code in codes:
-                if code.format == zxingcpp.BarcodeFormat.QRCode:
-                    lines.append(code.text)
-                elif code.format == zxingcpp.BarcodeFormat.EAN13 and code.text.startswith(("978", "979")):
-                    lines.append(f"ISBN: {code.text}")
-                else:
-                    lines.append(f"{code.format.name}: {code.text}")
+                lines.append(code.text if code.format == zxingcpp.BarcodeFormat.QRCode else self._label(code))
             if lines:
                 alt_texts.append((item, {"alt_text": "\n".join(lines), "review_needed": False, "review_reason": ""}))
-            elif (item.metadata.get("figure_kind") or {}).get("kind") == "code":
+            elif (item.metadata.get(self.kind_key) or {}).get("kind") == self.code_kind:
                 alt_texts.append((item, {"alt_text": "", "review_needed": True, "review_reason": "QR code could not be read"}))
         contents = {}
         for page_id, figure_ids in stripped.items():
