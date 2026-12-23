@@ -121,6 +121,7 @@ _STEP_FACTORY: StepFactory = {
 
     "parse_page": agent.page.ParsePageAgent,
     "build_page": agent.page.BuildPageAgent,
+    "aggregate_review_feedback": agent.page.AggregateReviewFeedbackAgent,
 
     "recover_figures": agent.figure.RecoverFiguresAgent,
     "clean_figures": agent.figure.CleanFiguresAgent,

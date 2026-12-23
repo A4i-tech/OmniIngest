@@ -4,7 +4,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
-This release is 3.0.0. It removes `page_image`, `box_of`, `after_of`, `drop_text_figures`, `place_table_figures` and `place_figures`, and changes the output of `decode_codes`.
+This release is 3.0.0. It removes `page_image`, `box_of`, `after_of`, `drop_text_figures`, `place_table_figures` and `place_figures`, and changes the output of `decode_codes`, `place_by_layout` and `build_page`.
 
 ### Added
 
@@ -20,16 +20,20 @@ This release is 3.0.0. It removes `page_image`, `box_of`, `after_of`, `drop_text
 - `keep_source` on `ocr` keeps each item's content before OCR in the new `KnowledgeItem.source`. JSON output leaves it out.
 - `attach` on `extract` chooses whether the model receives the `content` of each input item or its `source`.
 
+- `aggregate_review_feedback` merges the `flags` of each remediation block and of each `accessibility` result into `review_needed` and `review_reason`. A flag is `{code, reason, step}`. Any step, or a jq `transform`, can add one.
+
 ### Changed
 
 - `decode_codes` writes a paragraph that holds a Markdown link `[caption or address](address)` for a figure that is only QR codes, where it used to write the bare address. A consumer that reads `remediation.blocks[].text` as a URL must read the link.
 - `build_page` sets `remediation.blocks[].markers` from `list_labels`, or from the OCR numbering when there are none, and removes the label from `items` when the OCR left it in the item text.
 - `parse_page` reads a line that starts with a lettered, Roman-numeral or native-script label such as `(a)`, `(iii)` or `b.` as a list item.
-- `build_page` no longer flags a recovered figure with "figure added by a recovery step, check its place". `place_by_layout` sets `order_note` when it cannot place a figure.
+- `build_page` no longer flags a recovered figure with "figure added by a recovery step, check its place". `place_by_layout` adds a `placement` flag when it cannot place a figure.
 - `extract` writes the output of a `foreach` document whose `id` matches no item to the pipeline metadata. It has done so since 2.0.2, where 2.0.1 raised `KeyError`, and it is now documented.
 - `recover_figures` and `clean_figures` read the page PDF from `item.source`. A page that `ocr` read without `keep_source` fails them with "has no source".
 
 ### Removed
+
+- `order_note` on a block, `colour_use` and `colour_hint` in `build_page` decisions, and the `review_needed` and `review_reason` that `build_page`, `place_by_layout` and `decode_codes` wrote. They write `flags`; run `aggregate_review_feedback` after the last step that adds one. Raise a colour flag in the caller's pipeline.
 
 - `drop_text_figures`. Use `clean_figures`, and list the kinds that hold only printed words under `drop_kinds`. Nothing is dropped by kind unless `drop_kinds` is set.
 - `place_table_figures` and `place_figures`. Use `place_by_layout`.

@@ -11,7 +11,7 @@ from PIL import Image
 from omni_ingest.agent import figure as figure_module
 from omni_ingest.agent.document import OcrAgent
 from omni_ingest.agent.figure import CleanFiguresAgent, DecodeCodesAgent, PlaceByLayoutAgent, RecoverFiguresAgent, xy_order
-from omni_ingest.agent.page import BuildPageAgent, ParsePageAgent, RemediationBlock
+from omni_ingest.agent.page import AggregateReviewFeedbackAgent, BuildPageAgent, ParsePageAgent, RemediationBlock
 from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource
 from omni_ingest.core.ocr import OcrOutputFormat
 from omni_ingest.core.pipeline import IngestionContext, PipelineRunner, create_pipeline_from_config, get_step_class
@@ -157,7 +157,7 @@ async def test_parse_page_numbered_captions_and_abbreviations_stay_paragraphs():
     assert blocks[0]["text"] == "Fig. 1.2 Plant cell\nDr. Rao\nNo. 5"
 
 
-async def _build_page_ctx(markdown, decisions, blocks=None, recovered=None, figures=(), colours=None, labels=None):
+async def _build_page_ctx(markdown, decisions, blocks=None, recovered=None, figures=(), labels=None):
     page = KnowledgeItem(content=ByteContent.from_bytes(markdown.encode(), content_type="text/markdown"), metadata={"page": 4})
     ctx = create_ctx([page, *figures])
     if blocks is None:
@@ -174,17 +174,18 @@ async def _build_page_ctx(markdown, decisions, blocks=None, recovered=None, figu
             "action": a,
             "reason": r,
             "label_of": rest[0] if rest else "",
-            "colour_use": (colours or {}).get(i, ("none", ""))[0],
-            "colour_hint": (colours or {}).get(i, ("none", ""))[1],
+            "colour_use": "none",
+            "colour_hint": "",
         }
         for i, a, r, *rest in decisions
     ]
     await BuildPageAgent().run(ctx)
+    await AggregateReviewFeedbackAgent().run(ctx)
     return page, ctx
 
 
-async def _build_page(markdown, decisions, blocks=None, recovered=None, colours=None, labels=None):
-    page, _ = await _build_page_ctx(markdown, decisions, blocks, recovered, colours=colours, labels=labels)
+async def _build_page(markdown, decisions, blocks=None, recovered=None, labels=None):
+    page, _ = await _build_page_ctx(markdown, decisions, blocks, recovered, labels=labels)
     return page.metadata
 
 
@@ -405,8 +406,9 @@ async def test_decode_codes_flags_a_link_whose_text_is_a_caption_attached_to_the
     await DecodeCodesAgent().run(create_ctx([page, figure]))
 
     (block,) = page.metadata["remediation"]["blocks"]
-    assert (block["text"], block["review_needed"]) == ("[Scan here](https://example.org/a)", True)
-    assert "check that it belongs" in block["review_reason"]
+    assert block["text"] == "[Scan here](https://example.org/a)"
+    assert [(flag["code"], flag["step"]) for flag in block["flags"]] == [("qr_caption", "decode_codes")]
+    assert "check that it belongs" in block["flags"][0]["reason"]
 
 
 async def test_decode_codes_does_not_flag_a_link_that_has_no_caption():
@@ -416,7 +418,7 @@ async def test_decode_codes_does_not_flag_a_link_that_has_no_caption():
     await DecodeCodesAgent().run(create_ctx([page, figure]))
 
     (block,) = page.metadata["remediation"]["blocks"]
-    assert block["review_needed"] is False
+    assert block["flags"] == []
 
 
 async def test_decode_codes_keeps_the_table_cell_of_a_qr_link():
@@ -442,7 +444,7 @@ async def test_decode_codes_flags_a_figure_classified_as_a_code_that_cannot_be_r
     await DecodeCodesAgent().run(ctx)
 
     assert figure in ctx.items
-    assert figure.metadata["accessibility"] == {"alt_text": "", "review_needed": True, "review_reason": "QR code could not be read"}
+    assert figure.metadata["accessibility"] == {"alt_text": "", "flags": [{"code": "qr_unreadable", "reason": "QR code could not be read", "step": "decode_codes"}]}
 
 
 async def test_decode_codes_keeps_a_picture_with_a_qr_code_in_a_corner_and_adds_the_link_after_it():
@@ -760,36 +762,6 @@ async def test_build_page_drops_a_recovered_figure_records_it_and_removes_its_im
     assert _order(page.metadata) == ["One"]
     assert page.metadata["remediation"]["removed_artifacts"] == [{"kind": "repeats the table above", "value": str(figure_id)}]
     assert figure not in ctx.items
-
-
-async def test_build_page_flags_a_block_that_uses_a_colour_as_a_pointer_and_keeps_its_text():
-    metadata = await _build_page("Look at the red line.\n\nSecond.", [("b1", "keep", ""), ("b2", "keep", "")], colours={"b1": ("pointer", "the line labelled A")})
-
-    first, second = metadata["remediation"]["blocks"]
-    assert first["text"] == "Look at the red line."
-    assert first["review_needed"] is True
-    assert "colour used as a pointer; suggested wording: the line labelled A" in first["review_reason"]
-    assert second["review_needed"] is False
-
-
-async def test_build_page_does_not_flag_a_colour_that_is_the_observation_itself():
-    metadata = await _build_page("The litmus turns red.\n\nSecond.", [("b1", "keep", ""), ("b2", "keep", "")], colours={"b1": ("observation", "")})
-
-    assert [block["review_needed"] for block in metadata["remediation"]["blocks"]] == [False, False]
-
-
-async def test_build_page_flags_a_colour_pointer_without_a_suggestion_when_the_hint_is_empty():
-    metadata = await _build_page("Look at the red line.", [("b1", "keep", "")], colours={"b1": ("pointer", "")})
-
-    (block,) = metadata["remediation"]["blocks"]
-    assert block["review_reason"] == "colour used as a pointer"
-
-
-async def test_build_page_does_not_flag_a_figure_for_colour():
-    metadata = await _build_page('<image id="a"/>', [("b1", "keep", "")], colours={"b1": ("pointer", "the line labelled A")})
-
-    (block,) = metadata["remediation"]["blocks"]
-    assert block["review_needed"] is False
 
 
 async def test_parse_page_names_the_page_when_its_content_is_not_text():
@@ -1200,8 +1172,10 @@ async def test_build_page_flags_the_paragraph_written_from_a_converted_figure():
     page.metadata["decisions"] = [{"id": block["id"], "action": "keep"} for block in page.metadata["blocks"]]
 
     await BuildPageAgent().run(ctx)
+    await AggregateReviewFeedbackAgent().run(ctx)
 
     block = next(block for block in page.metadata["remediation"]["blocks"] if block["text"] == "Root Stem Leaf Flower")
+    assert [(flag["code"], flag["step"]) for flag in block["flags"]] == [("written_from_figure", "build_page")]
     assert block["review_needed"] is True
     assert "figure" in block["review_reason"]
 
@@ -1227,11 +1201,6 @@ async def test_parse_page_skips_image_items_without_a_page_number():
 
     assert "blocks" in page.metadata
     assert "blocks" not in image.metadata
-
-
-async def test_build_page_rejects_an_unknown_colour_use():
-    with pytest.raises(ValueError, match="invalid decisions"):
-        await _build_page("Look at the red line.", [("b1", "keep", "")], colours={"b1": ("Pointer", "")})
 
 
 async def test_build_page_accepts_null_optional_decision_fields():
@@ -1691,7 +1660,8 @@ def test_place_by_layout_flags_a_figure_placed_before_a_text_block_the_pdf_canno
 
     figure = next(block for block in placed if block["id"] == "b3")
     assert [block["id"] for block in placed] == ["b1", "b3", "b2"]
-    assert "check its place" in figure["order_note"]
+    assert [(flag["code"], flag["step"]) for flag in figure["flags"]] == [("placement", "place_by_layout")]
+    assert "check its place" in figure["flags"][0]["reason"]
 
 
 def test_place_by_layout_raises_for_a_figure_block_with_no_image_box():
@@ -1705,7 +1675,7 @@ def test_place_by_layout_leaves_the_ocr_order_and_flags_a_figure_when_the_pdf_ha
     placed, moved, located = PlaceByLayoutAgent._place_between(blocks, [], {"img": (50, 20, 300, 200)})
 
     assert ([block["id"] for block in placed], moved, located) == (["b1", "b2"], 0, 0)
-    assert "no text layer" in placed[1]["order_note"]
+    assert "no text layer" in placed[1]["flags"][0]["reason"]
 
 
 def _layout_ctx(blocks, source=None):
@@ -1769,3 +1739,97 @@ async def test_parse_page_reads_the_list_label_pattern_from_its_config():
     await ParsePageAgent(label_pattern=r"Step \d+").run(ctx)
 
     assert [(block["type"], block["markers"]) for block in page.metadata["blocks"]] == [("list", ["Step 1"]), ("list", ["Step 2"])]
+
+
+def _flagged_page(*blocks):
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"x", content_type="text/markdown"), metadata={"page": 1})
+    page.metadata["remediation"] = {"blocks": list(blocks), "removed_artifacts": []}
+    return page
+
+
+async def _aggregate(*items):
+    await AggregateReviewFeedbackAgent().run(create_ctx(list(items)))
+
+
+async def test_aggregate_review_feedback_joins_flag_reasons_in_order():
+    flags = [{"code": "a", "reason": "first", "step": "s1"}, {"code": "b", "reason": "second", "step": "s2"}]
+    page = _flagged_page({"id": "b1", "flags": flags})
+
+    await _aggregate(page)
+
+    block = page.metadata["remediation"]["blocks"][0]
+    assert (block["review_needed"], block["review_reason"], block["flags"]) == (True, "first; second", flags)
+
+
+async def test_aggregate_review_feedback_clears_a_block_without_flags():
+    page = _flagged_page({"id": "b1", "flags": [], "review_needed": True, "review_reason": "old"})
+
+    await _aggregate(page)
+
+    block = page.metadata["remediation"]["blocks"][0]
+    assert (block["review_needed"], block["review_reason"]) == (False, "")
+
+
+async def test_aggregate_review_feedback_keeps_one_reason_for_a_repeated_reason():
+    flags = [{"code": "a", "reason": "same", "step": "s1"}, {"code": "b", "reason": "same", "step": "s2"}]
+    page = _flagged_page({"id": "b1", "flags": flags})
+
+    await _aggregate(page)
+
+    block = page.metadata["remediation"]["blocks"][0]
+    assert (block["review_reason"], len(block["flags"])) == ("same", 2)
+
+
+async def test_aggregate_review_feedback_aggregates_an_accessibility_result():
+    figure = KnowledgeItem(content=ByteContent(), metadata={"kind": "image", "accessibility": {"alt_text": "", "flags": [{"code": "qr_unreadable", "reason": "QR code could not be read", "step": "decode_codes"}]}})
+
+    await _aggregate(figure)
+
+    assert figure.metadata["accessibility"]["review_needed"] is True
+    assert figure.metadata["accessibility"]["review_reason"] == "QR code could not be read"
+
+
+async def test_aggregate_review_feedback_leaves_an_item_without_flags_alone():
+    figure = KnowledgeItem(content=ByteContent(), metadata={"kind": "image", "accessibility": {"alt_text": "x"}})
+
+    await _aggregate(figure)
+
+    assert figure.metadata["accessibility"] == {"alt_text": "x"}
+
+
+async def test_aggregate_review_feedback_names_the_item_of_a_malformed_flag():
+    page = _flagged_page({"id": "b1", "flags": [{"code": "a", "step": "s"}]})
+
+    with pytest.raises(ValueError, match=r"page 1.*b1"):
+        await _aggregate(page)
+
+
+def test_aggregate_review_feedback_is_a_registered_step():
+    assert get_step_class("aggregate_review_feedback") is AggregateReviewFeedbackAgent
+
+
+async def test_build_page_records_a_model_flag_with_its_code_and_step():
+    metadata = await _build_page("Maek it.", [("b1", "flag", "maek may be a letter error")])
+
+    (block,) = metadata["remediation"]["blocks"]
+    assert block["flags"] == [{"code": "decision", "reason": "maek may be a letter error", "step": "build_page"}]
+
+
+async def test_build_page_keeps_the_flags_a_step_put_on_a_block():
+    flag = {"code": "placement", "reason": "check its place", "step": "place_by_layout"}
+    blocks = [{**RemediationBlock(id="b1", type="paragraph", text="Body.").model_dump(), "flags": [flag]}]
+
+    metadata = await _build_page("Body.", [("b1", "keep", "")], blocks=blocks)
+
+    assert metadata["remediation"]["blocks"][0]["flags"] == [flag]
+
+
+async def test_build_page_ignores_a_colour_use_in_the_decision():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"Look at the red line.", content_type="text/markdown"), metadata={"page": 4})
+    ctx = create_ctx([page])
+    await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep", "colour_use": "pointer", "colour_hint": "the line A"}]
+
+    await BuildPageAgent().run(ctx)
+
+    assert page.metadata["remediation"]["blocks"][0]["flags"] == []

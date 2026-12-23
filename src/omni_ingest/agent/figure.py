@@ -10,7 +10,7 @@ import re
 import string
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING, ClassVar, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from PIL import Image
 from pydantic import BaseModel, Field, PositiveInt, ValidationError
@@ -142,6 +142,10 @@ class RecoverFiguresAgent(BaseModel, Step):
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"recovered": len(added)})
 
 
+def _placement(reason: str) -> dict[str, str]:
+    return {"code": "placement", "reason": reason, "step": "place_by_layout"}
+
+
 def _band(edges: list[float], position: float) -> int | None:
     return next((i for i, (low, high) in enumerate(zip(edges, edges[1:], strict=False)) if low <= position < high), None)
 
@@ -257,7 +261,7 @@ class PlaceByLayoutAgent(BaseModel, Step):
                 located[block["id"]] = box
         if not located:
             for figure in figures:
-                figure["order_note"] = "the PDF has no text layer to place this figure by, it stays where the OCR put it, check its place"
+                figure["flags"] = [*figure.get("flags", []), _placement("the PDF has no text layer to place this figure by, it stays where the OCR put it, check its place")]
             return blocks, 0, 0
         for figure in figures:
             if figure["image_id"] not in boxes:
@@ -277,7 +281,7 @@ class PlaceByLayoutAgent(BaseModel, Step):
             for figure in after.get(block["id"], []):
                 following = next((candidate for candidate in blocks[index + 1 :] if candidate["id"] not in moving), None)
                 if following is not None and following["id"] not in located:
-                    figure["order_note"] = "figure placed after the last text block the PDF could locate, check its place"
+                    figure["flags"] = [*figure.get("flags", []), _placement("figure placed after the last text block the PDF could locate, check its place")]
                 result.append(figure)
         return result, sum(1 for before, after_ in zip(blocks, result, strict=True) if before["id"] != after_["id"]), len(located)
 
@@ -420,7 +424,7 @@ class DecodeCodesAgent(BaseModel, Step):
                 raise RuntimeError(f"Figure {item.id} is a QR code, but its page has no remediation blocks. Run build_page before decode_codes.")
         blocks_of = {page_id: list(page.metadata["remediation"]["blocks"]) for page_id, page in pages.items() if "remediation" in page.metadata}
         stripped: dict[str, list[uuid.UUID]] = {}
-        alt_texts = []
+        alt_texts: list[tuple[KnowledgeItem, dict[str, Any]]] = []
         removed = set()
         for item, image, codes in decoded:
             if any(item is figure for figure, _, _ in qr_only):
@@ -444,12 +448,10 @@ class DecodeCodesAgent(BaseModel, Step):
                         caption = " ".join(block["text"].split()) if alone else ""
                         links = "\n".join(_link(caption, code.text) for code in codes)
                         if alone:
-                            reasons = [block["review_reason"], "link text is the caption attached to the QR code, check that it belongs to it"] if caption else [block["review_reason"]]
-                            rewritten.append(
-                                {**block, "type": "paragraph", "text": links, "image_id": "", "review_needed": block["review_needed"] or bool(caption), "review_reason": "; ".join(filter(None, reasons))}
-                            )
+                            flags = [*block["flags"], *([{"code": "qr_caption", "reason": "link text is the caption attached to the QR code, check that it belongs to it", "step": "decode_codes"}] if caption else [])]
+                            rewritten.append({**block, "type": "paragraph", "text": links, "image_id": "", "flags": flags})
                         else:
-                            rewritten += [block, {**block, "id": f"{block['id']}-link", "type": "paragraph", "text": links, "image_id": "", "review_needed": False, "review_reason": ""}]
+                            rewritten += [block, {**block, "id": f"{block['id']}-link", "type": "paragraph", "text": links, "image_id": "", "flags": []}]
                     blocks_of[page_id] = rewritten
                 if matched_pages:
                     if alone:
@@ -461,9 +463,9 @@ class DecodeCodesAgent(BaseModel, Step):
             for code in codes:
                 lines.append(code.text if code.format == zxingcpp.BarcodeFormat.QRCode else self._label(code))
             if lines:
-                alt_texts.append((item, {"alt_text": "\n".join(lines), "review_needed": False, "review_reason": ""}))
+                alt_texts.append((item, {"alt_text": "\n".join(lines), "flags": []}))
             elif (item.metadata.get(self.kind_key) or {}).get("kind") == self.code_kind:
-                alt_texts.append((item, {"alt_text": "", "review_needed": True, "review_reason": "QR code could not be read"}))
+                alt_texts.append((item, {"alt_text": "", "flags": [{"code": "qr_unreadable", "reason": "QR code could not be read", "step": "decode_codes"}]}))
         contents = {}
         for page_id, figure_ids in stripped.items():
             text = await page_text(ctx, pages[page_id])
