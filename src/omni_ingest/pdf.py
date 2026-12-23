@@ -17,6 +17,7 @@ from pypdf.generic import ArrayObject, ByteStringObject, ContentStream, Dictiona
 
 Rect = tuple[float, float, float, float]
 Matrix = tuple[float, float, float, float, float, float]
+WORD = re.compile(r"\w+")
 
 
 def intersect(a: Rect, b: Rect) -> Rect:
@@ -39,6 +40,14 @@ def visible_regions(page: Page, regions: Iterable[Rect], *, clip: bool = True) -
 PDFIUM = ThreadPoolExecutor(max_workers=1)  # PDFium is not thread-safe, even across documents
 
 _PNG_MODES = {"1", "L", "LA", "P", "RGB", "RGBA"}
+
+
+def image_regions(page: Page, *, padding: float = 0, include_vector: bool = False, include_tables: bool = False, clip: bool = True) -> list[Rect]:
+    regions = page.image_boxes()
+    tables = [] if include_tables or not include_vector else page.table_boxes()
+    if include_vector:
+        regions.extend(rect for rect in page.drawing_clusters() if not any(area(intersect(rect, table)) >= area(rect) * 0.8 for table in tables))
+    return [intersect((r[0] - padding, r[1] - padding, r[2] + padding, r[3] + padding), page.rect) if padding else r for r in visible_regions(page, regions, clip=clip)]
 
 
 def _near(a: Rect, b: Rect, gap: float) -> bool:
@@ -105,8 +114,7 @@ def _within(e: Rect, box: Rect) -> bool:
 
 def _lines(positions: Iterable[float]) -> int:
     # Rule positions within 3 pt count as one line, as in PyMuPDF snapping
-    ordered = sorted(positions)
-    return sum(b - a > 3 for a, b in zip(ordered, ordered[1:], strict=False)) + 1 if ordered else 0
+    return len(_snap(positions))
 
 
 def _snap(positions: Iterable[float]) -> list[float]:
@@ -459,7 +467,7 @@ class Page:
     def word_boxes(self) -> list[tuple[str, Rect]]:
         textpage = self._page.get_textpage()
         words = []
-        for match in re.finditer(r"\w+", textpage.get_text_range()):
+        for match in WORD.finditer(textpage.get_text_range()):
             boxes = [self._box(*textpage.get_charbox(index)) for index in range(match.start(), match.end())]
             words.append((match.group().lower(), (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))))
         return words

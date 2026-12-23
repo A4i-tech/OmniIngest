@@ -22,9 +22,9 @@ SEPARATOR_CELL = re.compile(r":?-+:?")
 
 
 def page_source(page: KnowledgeItem) -> ByteContent:
-    if page.source is None:
-        raise RuntimeError(f"Page {page.metadata['page']} ({page.id}) has no source. Run ocr with keep_source first.")
-    return page.source
+    if page.original_content is None:
+        raise ValueError(f"Page {page.metadata['page']} ({page.id}) has no source. Run ocr with keep_source first.")
+    return page.original_content
 
 
 class ReviewFlag(BaseModel):
@@ -36,7 +36,7 @@ class ReviewFlag(BaseModel):
 def _without_label(item: str, label: str) -> str:
     if not label:
         return item
-    if item.startswith(label):
+    if item == label or item.startswith(label + " "):
         return item[len(label) :].lstrip()
     core = re.sub(r"\W", "", label)
     return rest if core and (rest := re.sub(rf"^\(?{re.escape(core)}[.)]\s+", "", item)) != item else item
@@ -44,6 +44,11 @@ def _without_label(item: str, label: str) -> str:
 
 def _flag(code: str, reason: str) -> ReviewFlag:
     return ReviewFlag(code=code, reason=reason, step="build_page")
+
+
+class ListLabel(BaseModel):
+    id: str
+    label: str | None
 
 
 class PageBlock(BaseModel):
@@ -96,12 +101,15 @@ class BlockDecision(BaseModel):
         return "" if value is None else value
 
 
-class ParsePageAgent(BaseModel, Step):
-    label_pattern: str = Field(default=LABEL, description="Regular expression for a printed list label, such as 1. or (a)")
-    bullets: str = Field(default=BULLET, description="Characters that start a bulleted list item")
+class ListStyle(BaseModel):
+    label_pattern: re.Pattern[str] = Field(default=re.compile(LABEL), description="Regular expression for a printed list label, such as 1. or (a)")
+    bullets: str = Field(default=BULLET, min_length=1, description="Characters that start a bulleted list item")
+    blocks_key: str = Field(default="blocks", description="Metadata key of the page blocks")
 
+
+class ParsePageAgent(ListStyle, Step):
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
-        list_item = re.compile(rf"(?P<marker>[{re.escape(self.bullets)}]|{self.label_pattern})\s+(?P<text>\S.*)")
+        list_item = re.compile(rf"(?P<marker>[{re.escape(self.bullets)}]|{self.label_pattern.pattern})\s+(?P<text>\S.*)")
         pages = page_items(ctx)
         parsed = []
         ctx.progress(0, len(pages), "parsing pages")
@@ -161,17 +169,14 @@ class ParsePageAgent(BaseModel, Step):
             parsed.append((item, blocks))
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
         for item, blocks in parsed:
-            item.metadata["blocks"] = blocks
+            item.metadata[self.blocks_key] = blocks
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"pages": len(pages), "blocks": sum(len(blocks) for _, blocks in parsed)})
 
 
-class BuildPageAgent(BaseModel, Step):
+class BuildPageAgent(ListStyle, Step):
     replaces_items: ClassVar[bool] = True
-    label_pattern: str = Field(default=LABEL, description="Regular expression for a printed list label, such as 1. or (a)")
-    bullets: str = Field(default=BULLET, description="Characters that start a bulleted list item")
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
-        label_only = re.compile(self.label_pattern)
         pages = page_items(ctx)
         counts = {"kept": 0, "removed": 0}
         commits = []
@@ -180,9 +185,13 @@ class BuildPageAgent(BaseModel, Step):
             page = item.metadata["page"]
             text = await item.text(ctx)
             recovered: set[str] = set(item.metadata.get("recovered_figures") or [])
-            list_labels = {entry["id"]: entry["label"] for entry in item.metadata.get("list_labels") or []}
+            try:
+                entries = [ListLabel.model_validate(entry) for entry in item.metadata.get("list_labels") or []]
+            except ValidationError as e:
+                raise ValueError(f"Page {page}: invalid list_labels: {e}") from e
+            list_labels = {entry.id: entry.label or "" for entry in entries}
             source = " ".join(text.split())
-            blocks = item.metadata["blocks"]
+            blocks = item.metadata[self.blocks_key]
             try:
                 decisions = [BlockDecision.model_validate(decision) for decision in item.metadata["decisions"]]
             except ValidationError as e:
@@ -211,9 +220,9 @@ class BuildPageAgent(BaseModel, Step):
                             label_flags.setdefault(target, []).append(_flag("label_dropped", f"label ignored: block {block['id']} is dropped"))
                         continue
                     if target not in figure_ids:
-                        label_ignored[block["id"]] = _flag("label_ignored", f"label ignored: {target} is not a figure block")
+                        label_ignored[block["id"]] = _flag("label_ignored_target", f"label ignored: {target} is not a figure block")
                     elif block["type"] not in ("paragraph", "heading"):
-                        label_ignored[block["id"]] = _flag("label_ignored", f"label ignored: a {block['type']} cannot label a figure")
+                        label_ignored[block["id"]] = _flag("label_ignored_type", f"label ignored: a {block['type']} cannot label a figure")
                     else:
                         labels.setdefault(target, []).append(block["text"])
                         if decision.action == "flag":
@@ -256,8 +265,8 @@ class BuildPageAgent(BaseModel, Step):
                 label_reasons = []
                 if block["type"] == "list":
                     printed = [marker if marker not in self.bullets else "" for marker in block["markers"]]
-                    item_labels = [list_labels.get(f"{block['id']}.{index}", label) for index, label in enumerate(printed)]
-                    item_labels = [label if label_only.fullmatch(label) else "" for label in item_labels]
+                    read = [list_labels.get(f"{block['id']}.{index}") for index in range(len(printed))]
+                    item_labels = [ocr if label is None or label == ocr else label if self.label_pattern.fullmatch(label) else "" for ocr, label in zip(printed, read, strict=True)]
                     if item_labels != printed:
                         label_reasons.append(_flag("list_labels", "list labels read from the page differ from the OCR numbering"))
                     block = {
@@ -270,6 +279,7 @@ class BuildPageAgent(BaseModel, Step):
                     *([_flag("decision", decision.reason)] if decision.action == "flag" else []),
                     *label_reasons,
                     *label_flags.get(block["id"], []),
+                    *([_flag("recovered_figure", "figure added by a recovery step, check its place")] if block["type"] == "figure" and block["image_id"] in recovered else []),
                     *([label_ignored[block["id"]]] if block["id"] in label_ignored else []),
                     *(
                         [_flag("written_from_figure", "paragraph written from a figure, check its place")]
@@ -281,7 +291,7 @@ class BuildPageAgent(BaseModel, Step):
                     {
                         **block,
                         "text": "\n".join(labels[block["id"]]) if block["id"] in labels else block["text"],
-                        "flags": [flag if isinstance(flag, dict) else flag.model_dump() for flag in reasons],
+                        "flags": reasons,
                     }
                 )
             markers = Counter(IMAGE_MARKER.findall(text))
@@ -301,21 +311,3 @@ class BuildPageAgent(BaseModel, Step):
         gone = {figure_id for _, _, dropped_ids in commits for figure_id in dropped_ids}
         ctx.items = [candidate for candidate in ctx.items if str(candidate.id) not in gone]
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata=counts)
-
-
-class AggregateReviewFeedbackAgent(BaseModel, Step):
-    async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
-        merged = 0
-        for item in ctx.items:
-            blocks = (item.metadata.get("remediation") or {}).get("blocks") or []
-            for owner, holder in [(f"page {item.metadata.get('page')} block {block.get('id')}", block) for block in blocks] + [(f"item {item.id}", item.metadata.get("accessibility"))]:
-                if not isinstance(holder, dict) or not isinstance(holder.get("flags"), list):
-                    continue
-                try:
-                    flags = [ReviewFlag.model_validate(flag) for flag in holder["flags"]]
-                except ValidationError as e:
-                    raise ValueError(f"{owner}: invalid review flag: {e}") from e
-                holder["review_needed"] = bool(flags)
-                holder["review_reason"] = "; ".join(dict.fromkeys(flag.reason for flag in flags))
-                merged += bool(flags)
-        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"flagged": merged})

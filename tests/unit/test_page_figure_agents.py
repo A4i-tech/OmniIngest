@@ -10,8 +10,9 @@ from PIL import Image
 
 from omni_ingest.agent import figure as figure_module
 from omni_ingest.agent.document import OcrAgent
-from omni_ingest.agent.figure import CleanFiguresAgent, DecodeCodesAgent, PlaceByLayoutAgent, RecoverFiguresAgent, xy_order
-from omni_ingest.agent.page import AggregateReviewFeedbackAgent, BuildPageAgent, ParsePageAgent, RemediationBlock
+from omni_ingest.agent.figure import CleanFiguresAgent, DecodeCodesAgent, PlaceByLayoutAgent, RecoverFiguresAgent, _read_codes_of, xy_order
+from omni_ingest.agent.governance import AggregateReviewFeedbackAgent
+from omni_ingest.agent.page import BuildPageAgent, ParsePageAgent, RemediationBlock
 from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource, StepStatus
 from omni_ingest.core.ocr import OcrOutputFormat
 from omni_ingest.core.pipeline import IngestionContext, PipelineRunner, create_pipeline_from_config, get_step_class
@@ -441,7 +442,7 @@ async def test_decode_codes_flags_a_figure_classified_as_a_code_that_cannot_be_r
     page.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
     ctx = create_ctx([page, figure])
 
-    await DecodeCodesAgent().run(ctx)
+    await DecodeCodesAgent(code_kind="code").run(ctx)
 
     assert figure in ctx.items
     assert figure.metadata["accessibility"] == {"alt_text": "", "flags": [{"code": "qr_unreadable", "reason": "QR code could not be read", "step": "decode_codes"}]}
@@ -464,7 +465,7 @@ async def test_decode_codes_takes_the_alt_text_of_a_code_from_the_configured_lab
     import zxingcpp
 
     labels = [{"format": "EAN13", "match": "^97[89]", "template": "ISBN: {text}"}]
-    page, figure, ctx = await _decode_codes(zxingcpp.BarcodeFormat.EAN13, "9780786838653", labels=labels)
+    page, figure, ctx = await _decode_codes(zxingcpp.BarcodeFormat.EAN13, "9780786838653", code_templates=labels)
 
     assert ctx.items == [page, figure]
     assert figure.metadata["accessibility"]["alt_text"] == "ISBN: 9780786838653"
@@ -497,7 +498,7 @@ def _pdf_with_images(boxes, width=600, height=800):
 async def _recover_figures(boxes, ocr_figure_boxes=(), with_source=True, ocr_extra=None, encoding="utf-8", text="Body text", covered_share=None):
     page = KnowledgeItem(content=ByteContent.from_bytes(text.encode(encoding), content_type="text/markdown", content_encoding=encoding), metadata={"page": 1})
     if with_source:
-        page.source = ByteContent.from_bytes(_pdf_with_images(boxes), content_type="application/pdf")
+        page.original_content = ByteContent.from_bytes(_pdf_with_images(boxes), content_type="application/pdf")
     ocr_figures = [
         KnowledgeItem(
             id=uuid.uuid4(),
@@ -598,7 +599,7 @@ async def _clean_figures(page_text, figures, crop_text, images=None, marker='<im
         items.append(KnowledgeItem(id=uuid.uuid4(), content=content, metadata=metadata))
     page.content = ByteContent.from_bytes((page_text + "".join("\n\n" + marker.format(item.id) for item in items[1:])).encode(encoding), content_type="text/markdown", content_encoding=encoding)
     if with_source:
-        page.source = ByteContent.from_bytes(_pdf_with_images([], width=600, height=800), content_type="application/pdf")
+        page.original_content = ByteContent.from_bytes(_pdf_with_images([], width=600, height=800), content_type="application/pdf")
     ctx = create_ctx(items)
 
     def factory(engine, params):
@@ -618,7 +619,7 @@ async def _clean_figures(page_text, figures, crop_text, images=None, marker='<im
     ctx.ocr_factory = factory
     if recovered:
         page.metadata["recovered_figures"] = [str(item.id) for item in items[1:] if item.metadata["name"] in recovered]
-    agent = CleanFiguresAgent(engine="fake", drop_kinds=["text_only"], **({"min_share": min_share} if min_share is not None else {}), **({"covered_share": covered_share} if covered_share is not None else {}))
+    agent = CleanFiguresAgent(engine="fake", drop_kinds=["text_only"], **({"min_share": min_share} if min_share is not None else {}), **({"contained_share": covered_share} if covered_share is not None else {}))
     await agent.run(ctx)
     kept = [item.metadata["name"] for item in ctx.items if item.metadata.get("kind") == "image"]
     return page, ctx, kept
@@ -803,7 +804,7 @@ async def test_clean_figures_names_a_figure_that_has_no_position():
 
 
 async def test_recover_figures_raises_when_a_page_has_no_source():
-    with pytest.raises(RuntimeError, match="no source"):
+    with pytest.raises(ValueError, match="no source"):
         await _recover_figures([(50, 50, 250, 250)], with_source=False)
 
 
@@ -1147,7 +1148,7 @@ async def test_clean_figures_stops_after_the_time_limit(monkeypatch):
 
 
 async def test_clean_figures_names_a_page_without_a_source():
-    with pytest.raises(RuntimeError, match="Page 1 .*has no source. Run ocr with keep_source first."):
+    with pytest.raises(ValueError, match="Page 1 .*has no source. Run ocr with keep_source first."):
         await _clean_figures("Plants make food.", [("box", [0, 0, 100, 700], "pdf", "text_only")], {"box": "New words here"}, with_source=False)
 
 
@@ -1181,7 +1182,7 @@ async def test_build_page_flags_the_paragraph_written_from_a_converted_figure():
     assert "figure" in block["review_reason"]
 
 
-def test_build_page_and_drop_text_figures_cannot_share_a_stage():
+def test_build_page_and_clean_figures_cannot_share_a_stage():
     with pytest.raises(ValueError, match="replace ctx.items"):
         PipelineRunner({"one": [CleanFiguresAgent(engine="x"), BuildPageAgent()]})
 
@@ -1391,7 +1392,7 @@ async def test_build_page_writes_nothing_when_a_later_page_fails():
 async def test_recover_figures_writes_nothing_when_a_later_page_fails():
     def page_with_source(number, pdf):
         page = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": number})
-        page.source = ByteContent.from_bytes(pdf, content_type="application/pdf")
+        page.original_content = ByteContent.from_bytes(pdf, content_type="application/pdf")
         return page
 
     first = page_with_source(1, _pdf_with_images([(50, 50, 250, 250)]))
@@ -1492,7 +1493,7 @@ async def test_ocr_keeps_the_content_it_replaces_as_the_source_when_asked():
     await OcrAgent(engine="fake", keep_source=True).run(ctx)
 
     assert await page.content.decode(ctx) == "# Title"
-    assert await page.source.read(ctx) == b"%PDF page"
+    assert await page.original_content.read(ctx) == b"%PDF page"
     assert len(ctx.items) == 1
 
 
@@ -1503,14 +1504,12 @@ async def test_ocr_keeps_no_source_by_default():
 
     await OcrAgent(engine="fake").run(ctx)
 
-    assert page.source is None
+    assert page.original_content is None
 
 
 @pytest.mark.asyncio
 async def test_a_failed_code_read_keeps_the_figure(monkeypatch):
     import zxingcpp
-
-    from omni_ingest.agent.figure import _read_codes_of
 
     def fail(_image):
         raise ValueError("Codeword length exceeds field maximum")
@@ -1529,7 +1528,7 @@ async def test_a_failed_code_read_keeps_the_figure(monkeypatch):
 
     _, codes = await _read_codes_of(None, Figure())
 
-    assert codes == []
+    assert codes is None
 
 
 GRID = ((100.0, 100.0, 400.0, 400.0), [100.0, 175.0, 250.0, 325.0, 400.0], [100.0, 250.0, 400.0])
@@ -1617,7 +1616,7 @@ def _placed_figure(block_id, image_id):
 def _place_figures(lines, blocks, boxes):
     with Pdf.open(_text_pdf(lines)) as pdf:
         source = pdf.page(0).word_boxes()
-    return PlaceByLayoutAgent._place_between(blocks, source, boxes)[0]
+    return PlaceByLayoutAgent._place_between("Page 1", blocks, source, boxes)[0]
 
 
 def test_xy_order_reads_the_left_column_before_the_right_and_a_full_width_title_first():
@@ -1661,19 +1660,24 @@ def test_place_by_layout_flags_a_figure_placed_before_a_text_block_the_pdf_canno
 
     figure = next(block for block in placed if block["id"] == "b3")
     assert [block["id"] for block in placed] == ["b1", "b3", "b2"]
-    assert [(flag["code"], flag["step"]) for flag in figure["flags"]] == [("placement", "place_by_layout")]
+    assert [(flag["code"], flag["step"]) for flag in figure["flags"]] == [("placement_after_last_text", "place_by_layout")]
     assert "check its place" in figure["flags"][0]["reason"]
 
 
-def test_place_by_layout_raises_for_a_figure_block_with_no_image_box():
-    with pytest.raises(RuntimeError, match="not an item of the page"):
-        _place_figures([(50, 100, "alpha beta gamma")], [_placed_text("b1", "alpha beta gamma"), _placed_figure("b2", "missing")], {})
+def test_place_by_layout_leaves_and_flags_a_figure_whose_image_is_not_on_the_page():
+    lines = [(50, 300, "alpha beta gamma")]
+    blocks = [_placed_text("b1", "alpha beta gamma"), _placed_figure("b2", "repeat"), _placed_figure("b3", "img")]
+
+    placed = _place_figures(lines, blocks, {"img": (50, 20, 300, 200)})
+
+    assert [block["id"] for block in placed] == ["b3", "b1", "b2"]
+    assert [flag["code"] for flag in placed[2]["flags"]] == ["placement_no_image"]
 
 
 def test_place_by_layout_leaves_the_ocr_order_and_flags_a_figure_when_the_pdf_has_no_text_layer():
     blocks = [_placed_text("b1", "alpha beta gamma"), _placed_figure("b2", "img")]
 
-    placed, moved, located = PlaceByLayoutAgent._place_between(blocks, [], {"img": (50, 20, 300, 200)})
+    placed, moved, located = PlaceByLayoutAgent._place_between("Page 1", blocks, [], {"img": (50, 20, 300, 200)})
 
     assert ([block["id"] for block in placed], moved, located) == (["b1", "b2"], 0, 0)
     assert "no text layer" in placed[1]["flags"][0]["reason"]
@@ -1682,7 +1686,7 @@ def test_place_by_layout_leaves_the_ocr_order_and_flags_a_figure_when_the_pdf_ha
 def _layout_ctx(blocks, source=None):
     page = KnowledgeItem(
         content=ByteContent.from_bytes(b"# t", content_type="text/markdown"),
-        source=ByteContent.from_bytes(source or _text_pdf([(50, 100, "alpha beta gamma")]), content_type="application/pdf"),
+        original_content=ByteContent.from_bytes(source or _text_pdf([(50, 100, "alpha beta gamma")]), content_type="application/pdf"),
         metadata={"page": 1, **({"blocks": blocks} if blocks is not None else {})},
     )
     figure = KnowledgeItem(
@@ -1854,7 +1858,7 @@ async def test_ocr_keeps_the_source_when_the_engine_returns_the_content_unchange
 
     await OcrAgent(engine="fake", keep_source=True).run(ctx)
 
-    assert await page.source.read(ctx) == b"%PDF page"
+    assert await page.original_content.read(ctx) == b"%PDF page"
 
 
 async def test_a_second_ocr_with_keep_source_does_not_replace_the_original_source():
@@ -1865,7 +1869,7 @@ async def test_a_second_ocr_with_keep_source_does_not_replace_the_original_sourc
     await OcrAgent(engine="fake", keep_source=True).run(ctx)
     await OcrAgent(engine="fake", keep_source=True).run(ctx)
 
-    assert await page.source.read(ctx) == b"%PDF page"
+    assert await page.original_content.read(ctx) == b"%PDF page"
 
 
 @pytest.mark.parametrize("key", ["box_of", "after_of"])
@@ -1930,14 +1934,14 @@ def test_place_by_layout_gives_a_page_whose_text_layer_matches_no_block_its_own_
     blocks = [_placed_text("b1", "zzz qqq www"), _placed_figure("b2", "img")]
     source = [("alpha", (50, 100, 90, 112)), ("beta", (95, 100, 130, 112)), ("gamma", (135, 100, 180, 112))]
 
-    placed, _, located = PlaceByLayoutAgent._place_between(blocks, source, {"img": (50, 200, 300, 350)})
+    placed, _, located = PlaceByLayoutAgent._place_between("Page 1", blocks, source, {"img": (50, 200, 300, 350)})
 
     reason = placed[1]["flags"][0]["reason"]
     assert (located, "no text layer" in reason, "does not match" in reason) == (0, False, True)
 
 
 def test_place_by_layout_does_not_flag_a_page_that_holds_only_figures():
-    placed, _, _ = PlaceByLayoutAgent._place_between([_placed_figure("b1", "img")], [], {"img": (50, 200, 300, 350)})
+    placed, _, _ = PlaceByLayoutAgent._place_between("Page 1", [_placed_figure("b1", "img")], [], {"img": (50, 200, 300, 350)})
 
     assert placed[0].get("flags", []) == []
 
@@ -1986,3 +1990,78 @@ async def test_decode_codes_uses_the_address_as_the_link_text_when_the_template_
 
     (block,) = page.metadata["remediation"]["blocks"]
     assert block["text"] == "[https://example.org/a](https://example.org/a)"
+
+
+async def test_build_page_keeps_item_text_that_starts_like_its_label():
+    metadata = await _build_page("1. 1.5 cm long\n2. 2.25 cm wide", [("b1", "keep", "")])
+
+    assert metadata["remediation"]["blocks"][0]["items"] == ["1.5 cm long", "2.25 cm wide"]
+
+
+async def test_build_page_keeps_the_ocr_marker_its_own_pattern_rejects():
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"Q1 first", content_type="text/markdown"), metadata={"page": 1})
+    ctx = create_ctx([page])
+    await ParsePageAgent(label_pattern=r"Q\d").run(ctx)
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep"}]
+    page.metadata["list_labels"] = [{"id": "b1.0", "label": "Q1"}]
+
+    await BuildPageAgent().run(ctx)
+
+    assert page.metadata["remediation"]["blocks"][0]["markers"] == ["Q1"]
+
+
+@pytest.mark.parametrize("entry", [{"id": "b1.0"}, {"label": "1."}])
+async def test_build_page_names_the_page_of_a_bad_list_labels_entry(entry):
+    page = KnowledgeItem(content=ByteContent.from_bytes(b"1. one", content_type="text/markdown"), metadata={"page": 1})
+    ctx = create_ctx([page])
+    await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep"}]
+    page.metadata["list_labels"] = [entry]
+
+    with pytest.raises(ValueError, match="Page 1: invalid list_labels"):
+        await BuildPageAgent().run(ctx)
+
+
+@pytest.mark.parametrize("step, config", [
+    (ParsePageAgent, {"bullets": ""}),
+    (BuildPageAgent, {"label_pattern": "("}),
+    (CleanFiguresAgent, {"contained_share": 0}),
+    (CleanFiguresAgent, {"drop_kind": ["text_only"]}),
+    (DecodeCodesAgent, {"code_templates": [{"format": "EAN-13", "template": "{text}"}]}),
+    (DecodeCodesAgent, {"link_text": "{isbn}"}),
+])
+def test_step_config_is_checked_when_the_step_is_built(step, config):
+    with pytest.raises(ValueError):
+        step(**config)
+
+
+async def test_aggregate_review_feedback_rejects_flags_that_are_not_a_list():
+    with pytest.raises(ValueError, match="invalid review flag"):
+        await _aggregate(KnowledgeItem(content=ByteContent(), metadata={"accessibility": {"flags": {"code": "a"}}}))
+
+
+async def test_decode_codes_writes_a_qr_payload_that_is_not_a_web_address_as_text():
+    page, figure = _qr_page(_codes_png([("QRCode", "Hello World")]))
+    page.metadata["remediation"] = {"blocks": [_block(figure)], "removed_artifacts": []}
+
+    await DecodeCodesAgent().run(create_ctx([page, figure]))
+
+    assert page.metadata["remediation"]["blocks"][0]["text"] == "Hello World"
+
+
+def test_a_removed_step_says_what_replaces_it():
+    with pytest.raises(ValueError, match="page_image was removed in 3.0.0. Set keep_source: true on ocr."):
+        get_step_class("page_image")
+
+
+async def test_place_by_layout_counts_a_moved_figure_and_reports_progress():
+    ctx, figure = _layout_ctx(None)
+    page = ctx.items[0]
+    page.metadata["blocks"] = [_placed_text("b1", "alpha beta gamma"), _placed_figure("b2", str(figure.id))]
+    figure.metadata.update(bbox=[50, 20, 300, 60], bbox_unit="pt")
+    steps = []
+    ctx.progress = lambda done, total, message: steps.append((done, total))
+
+    result = await PlaceByLayoutAgent().run(ctx)
+
+    assert (result.metadata["moved"], steps) == (1, [(0, 1), (1, 1)])

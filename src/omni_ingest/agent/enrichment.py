@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import jq
 from datamodel_code_generator import GenerateConfig
 from datamodel_code_generator.dynamic import generate_dynamic_models
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import BaseModel, Field, PositiveInt, model_validator
 from pydantic_ai import BinaryContent, ModelRetry, NativeOutput, RunContext, ToolDefinition
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
@@ -77,6 +77,15 @@ async def _content(content: ByteContent, ctx: IngestionContext) -> str | BinaryC
     return await content.decode(ctx) if content_type.startswith("text/") else BinaryContent(data=await content.read(ctx), media_type=content_type)
 
 
+class StepError(BaseModel):
+    item: str | int
+    page: int | None
+    path: str
+    error: str
+    status: int | None
+    message: str
+
+
 class ExtractAssertion(BaseModel):
     expr: JqExpression = Field(..., description="jq expression that must evaluate truthy against extracted output")
     feedback: str = Field(..., description="Feedback sent to the model when the assertion fails")
@@ -107,6 +116,12 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
     concurrency: PositiveInt = Field(default=1, description="Maximum number of selected documents to extract concurrently")
     on_error: JqExpression | None = Field(default=None, description="jq expression giving the output when the model fails on a document, run on the document plus an error object; the failure is recorded in metadata.step_errors")
 
+    @model_validator(mode="after")
+    def _source_needs_item_ids(self) -> ExtractAgent:
+        if self.attach == "source" and self.input == ".text":
+            raise ValueError('attach: source needs input to select item ids, such as "[.id]"')
+        return self
+
     def _output_type(self, item: Any) -> type[BaseModel]:
         output = self.json_schema if isinstance(self.json_schema, dict) else jq.compile(self.json_schema).input_value(item).first()
         schema = {"type": "object", "properties": {"output": output}, "required": ["output"]}
@@ -115,9 +130,9 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
     def _attached(self, item: KnowledgeItem) -> ByteContent:
         if self.attach == "content":
             return item.content
-        if item.source is None:
-            raise ValueError(f"Item {item.id} has no source. Run ocr with keep_source before a step that attaches the source.")
-        return item.source
+        if item.original_content is None:
+            raise ValueError(f"Item {item.id} on page {item.metadata.get('page')} has no source. Run ocr with keep_source before a step that attaches the source.")
+        return item.original_content
 
     async def run(self, ctx: IngestionContext) -> StepResult:
         if not ctx.items:
@@ -139,29 +154,52 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
 
         ctx.progress(0, progress_total, "extracting")
         sem = asyncio.Semaphore(self.concurrency)
-        for done, task in enumerate(asyncio.as_completed([self._extract(ctx, item_doc, item_by_id, sem, advance) for item_doc in selected_docs]), 1):
-            item_doc, output = await task
-            if (item := _item_of(item_doc, item_by_id)) is not None:
-                current_item_doc = {
-                    "id": str(item.id),
-                    "source_uri": item.source_uri,
-                    "metadata": item.metadata,
-                }
-                item.metadata = _assign(current_item_doc, self.path, output)["metadata"]
-            else:
-                if isinstance(item_doc, dict) and item_doc.get("id") is not None:
-                    logger.warning("extract foreach document id %r matches no item, so the output is written to the pipeline metadata", item_doc["id"])
-                ctx.metadata = _assign({"metadata": ctx.metadata}, self.path, output)["metadata"]
-            advance(f"extracted {done}/{len(selected_docs)}")
+        errors: list[StepError] = []
+        tasks = [asyncio.create_task(self._extract(ctx, index, item_doc, item_by_id, sem, advance, errors)) for index, item_doc in enumerate(selected_docs)]
+        try:
+            for done, task in enumerate(asyncio.as_completed(tasks), 1):
+                item_doc, output = await task
+                if (item := _item_of(item_doc, item_by_id)) is not None:
+                    current_item_doc = {
+                        "id": str(item.id),
+                        "source_uri": item.source_uri,
+                        "metadata": item.metadata,
+                    }
+                    item.metadata = _assign(current_item_doc, self.path, output)["metadata"]
+                else:
+                    if isinstance(item_doc, dict) and item_doc.get("id") is not None:
+                        logger.warning("extract foreach document id %r matches no item, so the output is written to the pipeline metadata", item_doc["id"])
+                    ctx.metadata = _assign({"metadata": ctx.metadata}, self.path, output)["metadata"]
+                advance(f"extracted {done}/{len(selected_docs)}")
+        finally:
+            for pending in tasks:
+                pending.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"items_processed": len(selected_docs), "path": self.path})
+        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"items_processed": len(selected_docs), "degraded": len(errors), "path": self.path})
 
-    async def _extract(self, ingestion_ctx: IngestionContext, item_doc: Any, item_by_id: dict[str, KnowledgeItem], sem: asyncio.Semaphore, advance: Callable[[str], None]) -> tuple[dict[str, Any], Any]:
+    def _degrade(self, ctx: IngestionContext, index: int, item_doc: dict[str, Any], page: int | None, exc: Exception, message: str, errors: list[StepError]) -> tuple[dict[str, Any], Any]:
+        assert self.on_error is not None
+        error = StepError(item=item_doc.get("id") or index, page=page, path=self.path, error=type(exc).__name__, status=getattr(exc, "status_code", None), message=message)
+        logger.warning("extract degraded %s", error, exc_info=exc)
+        errors.append(error)
+        ctx.metadata.setdefault("step_errors", []).append(error.model_dump())
+        fallback = jq.compile(self.on_error).input_value({**item_doc, "error": error.model_dump(include={"error", "status", "message"})}).all()
+        if not fallback:
+            raise RuntimeError(f"extract page {page}: on_error returned nothing for {error.error}: {message}") from exc
+        return item_doc, fallback[0]
+
+    async def _extract(self, ingestion_ctx: IngestionContext, index: int, item_doc: Any, item_by_id: dict[str, KnowledgeItem], sem: asyncio.Semaphore, advance: Callable[[str], None], errors: list[StepError]) -> tuple[dict[str, Any], Any]:
         async with sem:
             item_doc = cast(dict[str, Any], item_doc)
             prompt_input = jq.compile(self.input).input_value(item_doc).first()
             item_ids: list[str] = prompt_input if isinstance(prompt_input, list) and all(item_id in item_by_id for item_id in prompt_input) else []
             prompt_context = jq.compile(self.context).input_value(item_doc).first() if self.context else None
+
+            item = _item_of(item_doc, item_by_id)
+            page = item.metadata.get("page") if item is not None else None
+            if self.attach == "source" and self.on_error is not None and any(item_by_id[item_id].original_content is None for item_id in item_ids):
+                return self._degrade(ingestion_ctx, index, item_doc, page, ValueError(), "an input item has no source", errors)
 
             user_prompt: str | list[Any]
             if self.mode == "buffered":
@@ -204,8 +242,6 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
                     content.append("This is the final item. You can no longer call this tool.")
                 return [*content, await _content(self._attached(item), ingestion_ctx)]
 
-            item = _item_of(item_doc, item_by_id)
-            page = item.metadata.get("page") if item is not None else None
             async with agent:
                 with trace_scope(page=page):
                     try:
@@ -214,10 +250,8 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
                         status = getattr(exc, "status_code", None)
                         if self.on_error is None or status in (401, 403):
                             raise
-                        error = {"error": type(exc).__name__, "status": status, "detail": str(exc)[:500]}
-                        logger.warning("extract degraded page=%s path=%s %s", page, self.path, error)
-                        ingestion_ctx.metadata.setdefault("step_errors", []).append({"item": item_doc.get("id"), "page": page, "path": self.path, **error})
-                        return item_doc, jq.compile(self.on_error).input_value({**item_doc, "error": error}).first()
+                        message = f"the model call failed with status {status}" if status else "the model output was not usable"
+                        return self._degrade(ingestion_ctx, index, item_doc, page, exc, message, errors)
             return item_doc, res.output.model_dump(mode="json")["output"]
 
 
@@ -252,7 +286,7 @@ class TransformAgent(BaseModel, Step):
                 item.metadata = doc.metadata
             else:
                 item = _item_from_doc(doc)
-                item.source = source[doc.id].source if doc.id in source else None
+                item.original_content = source[doc.id].original_content if doc.id in source else None
             ctx.items.append(item)
         if not ctx.items:
             return StepResult(status=StepStatus.SKIPPED, error="Transform produced no items", metadata={"items_in": count, "items_out": 0})

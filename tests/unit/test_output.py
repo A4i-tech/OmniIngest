@@ -244,10 +244,10 @@ async def test_write_many_skipped_is_not_failure(vector_store):
 async def test_json_dump_context_leaves_out_the_source_of_an_item():
     ctx = create_ctx(InMemoryGraphStore(), "x")
     page = KnowledgeItem(content=ByteContent.from_bytes(b"# text", content_type="text/markdown"))
-    page.source = ByteContent.from_bytes(b"%PDF page", content_type="application/pdf")
+    page.original_content = ByteContent.from_bytes(b"%PDF page", content_type="application/pdf")
     ctx.items = [page]
 
     dumped = await json_dump_context(ctx)
 
-    assert "source" not in dumped["items"][0]
+    assert "original_content" not in dumped["items"][0]
     assert "PDF page" not in json.dumps(dumped)

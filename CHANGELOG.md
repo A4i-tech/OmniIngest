@@ -4,21 +4,21 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
-This release is 3.0.0. It removes `page_image`, `box_of`, `after_of`, `drop_text_figures`, `place_table_figures` and `place_figures`, and changes the output of `decode_codes`, `place_by_layout` and `build_page`.
+This release is 3.0.0. It removes `page_image`, `box_of`, `after_of` and `drop_text_figures`, and changes the output of `decode_codes` and `build_page`. Finish or restart runs that 2.0.2 checkpointed before you upgrade: their items do not have the new item fields.
 
 ### Added
 
 - `bbox_unit` on a figure item says whether `bbox` is in points (`pt`, set by `recover_figures` and `image_extraction`) or pixels. The figure steps read it where they used `source: pdf`.
 - `label_pattern` and `bullets` on `parse_page` and `build_page`. The default label is a number of up to three digits, a single letter that is not an ASCII capital, or a lowercase Roman numeral. The default bullets do not include the en dash and do include `◆`. The marker and the text are named groups, so a `label_pattern` can have groups of its own.
-- `labels`, `kind_key`, `code_kind` and `link_text` on `decode_codes`, and `metadata.codes` on a figure that holds codes.
+- `code_templates`, `kind_key`, `code_kind` and `link_text` on `decode_codes`, and `metadata.codes` on a figure that holds codes.
 - `drop_kinds`, `kind_key` and `skip_code_figures` on `clean_figures`.
-- `blocks_key` on `place_by_layout`, which reports `unmatched_tables` and `located`.
-- `covered_share` on `recover_figures` and `clean_figures`, the share of a figure that another figure must cover. It was a fixed 0.5.
-- `place_by_layout` puts a figure that sits in a ruled table of the source PDF into that table's cell, then puts every other figure after the text block that precedes it on the source page. A page with no text layer keeps the OCR order and its figures get an `order_note`.
+- `blocks_key` on `parse_page`, `place_by_layout` and `build_page`. `place_by_layout` reports `unmatched_tables` and `located`.
+- `covered_share` on `recover_figures` and `contained_share` on `clean_figures`, the share of a figure that another figure must cover. Both were a fixed 0.5.
+- `place_by_layout` puts a figure that sits in a ruled table of the source PDF into that table's cell, then puts every other figure after the text block that precedes it on the source page. A page with no text layer keeps the OCR order and its figures are flagged.
 - `extract` has `on_error`, a jq expression that gives the output when the model fails on a document.
 - `build_page` takes the printed label of each list item from a `list_labels` list on the page, and a list label can be a number, a letter, a Roman numeral or a letter of another script.
-- `keep_source` on `ocr` keeps each item's content before OCR in the new `KnowledgeItem.source`. JSON output leaves it out.
-- `attach` on `extract` chooses whether the model receives the `content` of each input item or its `source`.
+- `keep_source` on `ocr` keeps each item's content before OCR in the new `KnowledgeItem.original_content`. JSON output leaves it out.
+- `attach` on `extract` chooses whether the model receives the `content` of each input item or its `source`, the content that `keep_source` kept.
 
 - `aggregate_review_feedback` merges the `flags` of each remediation block and of each `accessibility` result into `review_needed` and `review_reason`. A flag is `{code, reason, step}`. Any step, or a jq `transform`, can add one.
 
@@ -26,29 +26,33 @@ This release is 3.0.0. It removes `page_image`, `box_of`, `after_of`, `drop_text
 
 ### Changed
 
+- Every block that `parse_page` and `build_page` write now also has `table_of`, `row`, `col` and `flags`.
 - A pipeline that has `build_page`, `place_by_layout` or `decode_codes` without a later `aggregate_review_feedback` fails to load.
 - A block decision with a non-empty `box_of` or `after_of` is rejected, with a message that points to `place_by_layout`.
 - `ocr` with `keep_source` keeps the source of an item whose content it left unchanged, and does not replace a source that is already set.
-- An `after` validation no longer serializes `source`.
+- An `after` validation, JSON output and pickle output leave out `original_content`.
 - `recover_figures` sets `recovered` on its figures, and `clean_figures` uses it instead of `source: pdf`, which `image_extraction` also sets.
 - `place_by_layout` says the PDF has no text layer only when the page has no words, gives a page whose text matches no block its own reason, and adds no flag to a page with no other block.
 - `decode_codes` reads every code before it writes `codes` to a figure, so a QR figure with no page blocks fails without a partial write.
 - `extract` logs a warning when a `foreach` document has an `id` that matches no item.
 
-- `decode_codes` writes a paragraph that holds a Markdown link `[caption or address](address)` for a figure that is only QR codes, where it used to write the bare address. A consumer that reads `remediation.blocks[].text` as a URL must read the link.
-- `build_page` sets `remediation.blocks[].markers` from `list_labels`, or from the OCR numbering when there are none, and removes the label from `items` when the OCR left it in the item text.
+- `decode_codes` writes a paragraph that holds a Markdown link `[caption or address](address)` for a figure that is only QR codes with `http` or `https` addresses, where it used to write the bare address. Other payloads stay text. A consumer that reads `remediation.blocks[].text` as a URL must read the link.
+- `build_page` sets `remediation.blocks[].markers` from `list_labels`, or from the OCR numbering when there are none, and removes the label from `items` when the OCR left it in the item text. The marker of a bulleted item is `""`, where it was the bullet character, and so is a label that `list_labels` gives and `label_pattern` does not match.
 - `parse_page` reads a line that starts with a lettered, Roman-numeral or native-script label such as `(a)`, `(iii)` or `b.` as a list item.
-- `build_page` no longer flags a recovered figure with "figure added by a recovery step, check its place". `place_by_layout` adds a `placement` flag when it cannot place a figure.
+- `place_by_layout` adds a flag when it cannot place a figure or cannot match a table of the page: `placement_no_text_layer`, `placement_no_match`, `placement_before_first_text`, `placement_after_last_text`, `placement_unmatched_table` and `placement_no_image`, for a figure block whose image is not an item of the page.
+- `decode_codes` flags a figure block whose codes could not be read with `code_read_failed`, and `clean_figures` keeps such a figure.
+- `build_page` flags a recovered figure with `recovered_figure`, and names the two ignored-label cases `label_ignored_target` and `label_ignored_type`.
+- `extract` reports `degraded` in its result, the number of documents that took the `on_error` output.
 - `extract` writes the output of a `foreach` document whose `id` matches no item to the pipeline metadata. It has done so since 2.0.2, where 2.0.1 raised `KeyError`, and it is now documented.
-- `recover_figures` and `clean_figures` read the page PDF from `item.source`. A page that `ocr` read without `keep_source` fails them with "has no source".
+- `recover_figures` and `clean_figures` read the page PDF from `item.original_content`. A page that `ocr` read without `keep_source` fails them with "has no source".
 
 ### Removed
 
 - `order_note` on a block, `colour_use` and `colour_hint` in `build_page` decisions, and the `review_needed` and `review_reason` that `build_page`, `place_by_layout` and `decode_codes` wrote. They write `flags`; run `aggregate_review_feedback` after the last step that adds one. Raise a colour flag in the caller's pipeline.
 
+- `page_copies`, which `ocr` wrote to the context.
 - `drop_text_figures`. Use `clean_figures`, and list the kinds that hold only printed words under `drop_kinds`. Nothing is dropped by kind unless `drop_kinds` is set.
-- `place_table_figures` and `place_figures`. Use `place_by_layout`.
-- The built-in `ISBN: ` label for an EAN13 code in `decode_codes`. Add it under `labels`.
+- The built-in `ISBN: ` label for an EAN13 code in `decode_codes`. Add it under `code_templates`.
 - `core.content.image_marker` and `replace_marker`, which moved to `omni_ingest.port.ocr`, and `core.content.page_text` and `markdown_content`, which are now `KnowledgeItem.text` and `ByteContent.from_text`.
 - Box grouping (`box_of`) and moving a figure with `after_of` in `build_page`. `place_by_layout` places figures from the page geometry.
 - The `page_image` step, released in 2.0.2. Set `keep_source: true` on `ocr` instead, and use `attach: source` where the model needs the page.

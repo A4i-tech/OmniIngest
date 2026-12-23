@@ -110,6 +110,7 @@ class IngestionContext(Generic[ResourceT]):  # noqa: UP046
 
 FLAG_WRITING_STEPS = {"build_page", "place_by_layout", "decode_codes"}
 AGGREGATE_STEP = "aggregate_review_feedback"
+REMOVED_STEPS = {"page_image": "Set keep_source: true on ocr.", "drop_text_figures": "Use clean_figures."}
 StepFactory: TypeAlias = dict[str, type[Step]]
 _STEP_FACTORY: StepFactory = {
     "text": agent.modality.TextAgent,
@@ -123,7 +124,7 @@ _STEP_FACTORY: StepFactory = {
 
     "parse_page": agent.page.ParsePageAgent,
     "build_page": agent.page.BuildPageAgent,
-    "aggregate_review_feedback": agent.page.AggregateReviewFeedbackAgent,
+    "aggregate_review_feedback": agent.governance.AggregateReviewFeedbackAgent,
 
     "recover_figures": agent.figure.RecoverFiguresAgent,
     "clean_figures": agent.figure.CleanFiguresAgent,
@@ -314,7 +315,7 @@ class PipelineRunner:
             "items": [{"id": str(item.id), "source_uri": item.source_uri, "metadata": item.metadata} for item in ctx.items],
         }
         if result is not None:
-            doc["result"] = result.model_dump(mode="json", exclude={"items": {"__all__": {"content", "source"}}})
+            doc["result"] = result.model_dump(mode="json", exclude={"items": {"__all__": {"content", "original_content"}}})
         for check in validation:
             if check.mode not in modes:
                 continue
@@ -370,6 +371,8 @@ def register_step(id: str, cls: type[Step], override: bool = False):
 def get_step_class(id: str, factory: StepFactory | None = None) -> type[Step]:
     factory = factory or _STEP_FACTORY
     if id not in factory:
+        if id in REMOVED_STEPS:
+            raise ValueError(f"{id} was removed in 3.0.0. {REMOVED_STEPS[id]}")
         raise ValueError(f"Step {id} not found")
     return factory[id]
 

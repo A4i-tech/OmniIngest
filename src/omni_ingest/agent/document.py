@@ -16,16 +16,8 @@ if TYPE_CHECKING:
 from ..core.config import settings
 from ..core.model import ByteContent, JqExpression, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import Figure, OcrBuilderParams, OcrOutputFormat
-from ..pdf import PDFIUM, Page, Pdf, Rect, area, intersect, rasterize, visible_regions
+from ..pdf import PDFIUM, Pdf, Rect, image_regions, rasterize
 from ..port.ocr import image_marker
-
-
-def image_regions(page: Page, *, padding: float = 0, include_vector: bool = False, include_tables: bool = False, clip: bool = True) -> list[Rect]:
-    regions = page.image_boxes()
-    tables = [] if include_tables or not include_vector else page.table_boxes()
-    if include_vector:
-        regions.extend(rect for rect in page.drawing_clusters() if not any(area(intersect(rect, table)) >= area(rect) * 0.8 for table in tables))
-    return [intersect((r[0] - padding, r[1] - padding, r[2] + padding, r[3] + padding), page.rect) if padding else r for r in visible_regions(page, regions, clip=clip)]
 
 
 def figure_item(parent: KnowledgeItem, page_number: int, rect: Rect, png: bytes, id: uuid.UUID | None = None) -> KnowledgeItem:
@@ -169,7 +161,7 @@ class OcrAgent(BaseModel, Step):
     image_min_size: PositiveInt | None = Field(default=None, description="Smallest figure edge in pixels to extract")
     extract_header_footer: bool = Field(default=False, description="Keep page headers and footers out of the text and store them in item metadata")
     deduplicate: bool = Field(default=False, description="Create one image item for figures with identical bytes. Needs extract_images")
-    keep_source: bool = Field(default=False, description="Keep each item's content before OCR on item.source, so later steps can show the model the page")
+    keep_source: bool = Field(default=False, description="Keep each item's content before OCR on item.original_content, so later steps can show the model the page")
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         item_docs = [{"id": str(item.id), "metadata": item.metadata, "source_uri": item.source_uri} for item in ctx.items]
@@ -202,8 +194,8 @@ class OcrAgent(BaseModel, Step):
         figures_failed = 0
         async for source, changed in ocr(contents()):
             original = item_by_content_id[id(source)]
-            if self.keep_source and original.source is None:
-                original.source = source
+            if self.keep_source and original.original_content is None:
+                original.original_content = source
             if changed is source:  # 'is' is the right way to test for identical
                 continue
 

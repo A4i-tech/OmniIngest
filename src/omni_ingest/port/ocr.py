@@ -45,7 +45,6 @@ def replace_marker(text: str, figure_id: object, replacement: str = "") -> str:
     return re.sub(rf'<image id="{re.escape(str(figure_id))}"\s*/>', lambda _: replacement, text)
 
 
-
 class _DefaultAgentMixin(BaseModel, AgentMixin):
     """Combines with `BaseModel` so `AgentMixin`'s fields resolve to real defaults."""
 

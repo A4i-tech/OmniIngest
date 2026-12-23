@@ -241,7 +241,7 @@ async def test_extract_agent_attach_source_sends_the_content_the_item_had_before
     )
     ctx = create_ctx()
     page = KnowledgeItem(content=ByteContent.from_bytes(b"# ocr text", content_type="text/markdown"), metadata={"page": 1})
-    page.source = ByteContent.from_bytes(b"\xffpage 1", content_type="application/pdf")
+    page.original_content = ByteContent.from_bytes(b"\xffpage 1", content_type="application/pdf")
     ctx.items = [page]
     use_test_model(agent, {"keep": True}, monkeypatch)
 
@@ -262,7 +262,7 @@ async def test_extract_agent_attach_source_names_an_item_without_a_source(monkey
     ctx.items = [page]
     use_test_model(agent, "x", monkeypatch)
 
-    with pytest.raises(ValueError, match=rf"{page.id} has no source"):
+    with pytest.raises(ValueError, match=rf"{page.id} on page 1 has no source"):
         await agent.run(ctx)
 
 
@@ -302,7 +302,7 @@ async def test_concurrent_extract_agents_merge_metadata(monkeypatch):
     ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"), metadata={"existing": "keep"})]
     agents = [ExtractAgent(path=f".metadata.generated.{key}", prompt=key, schema={"type": "string"}) for key in ("first", "second")]
 
-    async def extract(agent, _ctx, item_doc, _item_by_id, _sem, _advance):
+    async def extract(agent, _ctx, _index, item_doc, _item_by_id, _sem, _advance, _errors):
         await asyncio.sleep(0.01 if agent.path.endswith("first") else 0)
         return item_doc, agent.prompt
 
@@ -318,7 +318,7 @@ async def test_concurrent_extract_agents_merge_root_metadata(monkeypatch):
     ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"))]
     agents = [ExtractAgent(foreach=".", path=f".metadata.{key}", prompt=key, schema={"type": "string"}) for key in ("first", "second")]
 
-    async def extract(agent, _ctx, item_doc, _item_by_id, _sem, _advance):
+    async def extract(agent, _ctx, _index, item_doc, _item_by_id, _sem, _advance, _errors):
         await asyncio.sleep(0.01 if agent.path.endswith("first") else 0)
         return item_doc, agent.prompt
 
@@ -378,13 +378,13 @@ async def test_transform_agent_keeps_the_source_of_an_item_it_rewrites():
     agent = TransformAgent(value=".items |= map(. + {text: (.text | ascii_upcase)})", update=["items"])
     ctx = create_ctx()
     page = KnowledgeItem(content=ByteContent.from_bytes(b"hello", content_type="text/plain"))
-    page.source = ByteContent.from_bytes(b"%PDF page", content_type="application/pdf")
+    page.original_content = ByteContent.from_bytes(b"%PDF page", content_type="application/pdf")
     ctx.items = [page]
 
     await agent.run(ctx)
 
     assert await ctx.items[0].content.decode(ctx) == "HELLO"
-    assert await ctx.items[0].source.read(ctx) == b"%PDF page"
+    assert await ctx.items[0].original_content.read(ctx) == b"%PDF page"
 
 
 @pytest.mark.asyncio
