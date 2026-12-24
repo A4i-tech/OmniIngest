@@ -1,9 +1,6 @@
-node_modules/
+# Paths excluded from the Semgrep PR gate.
+
+# local virtualenv, not our code
 .venv/
-venv/
+# compiled bytecode, not source
 **/__pycache__/
-**/migrations/
-**/tests/fixtures/
-**/test_data/
-**/*.test.*
-**/*.spec.*
