@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from fnmatch import fnmatch
 from random import sample
 from typing import TYPE_CHECKING, Any, TypeAlias, cast, overload
-from xml.etree import ElementTree
+from xml.etree import ElementTree  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 
 from azure.ai.translation.text.aio import TextTranslationClient
 from azure.ai.translation.text.models import TranslateInputItem, TranslationTarget

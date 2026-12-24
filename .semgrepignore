@@ -1,0 +1,6 @@
+# Paths excluded from the Semgrep PR gate.
+
+# local virtualenv, not our code
+.venv/
+# compiled bytecode, not source
+**/__pycache__/
