@@ -15,7 +15,7 @@ from datamodel_code_generator.dynamic import generate_dynamic_models
 from pydantic import BaseModel, Field, PositiveInt, model_validator
 from pydantic_ai import BinaryContent, ModelRetry, NativeOutput, RunContext, ToolDefinition
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
 
 if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
@@ -27,6 +27,7 @@ from ..core.tracing import trace_scope
 from ..port.translator import create_translator
 
 logger = logging.getLogger(__name__)
+MAX_TIMEOUTS = 2
 
 
 def _assign(doc: dict[str, Any], path: str, output: Any) -> dict[str, Any]:
@@ -245,12 +246,13 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
             async with agent:
                 with trace_scope(page=page):
                     try:
-                        res = await agent.run(user_prompt, deps=ExtractAgentDeps(cursor=0, buffered_ids=tuple(item_ids)))
-                    except (ModelHTTPError, UnexpectedModelBehavior) as exc:
+                        async with asyncio.timeout(self.timeout and MAX_TIMEOUTS * self.timeout):
+                            res = await agent.run(user_prompt, deps=ExtractAgentDeps(cursor=0, buffered_ids=tuple(item_ids)))
+                    except (TimeoutError, ModelAPIError, UnexpectedModelBehavior) as exc:
                         status = getattr(exc, "status_code", None)
                         if self.on_error is None or status in (401, 403):
                             raise
-                        message = f"the model call failed with status {status}" if status else "the model output was not usable"
+                        message = f"the model call failed with status {status}" if status else "the model output was not usable" if isinstance(exc, UnexpectedModelBehavior) else "the model could not be reached"
                         return self._degrade(ingestion_ctx, index, item_doc, page, exc, message, errors)
             return item_doc, res.output.model_dump(mode="json")["output"]
 

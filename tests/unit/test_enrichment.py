@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 from pydantic_ai import Agent, BinaryContent, capture_run_messages
-from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 
@@ -550,3 +550,47 @@ async def test_extract_agent_does_not_warn_for_a_document_without_an_id(monkeypa
         await agent.run(ctx)
 
     assert caplog.text == ""
+
+
+@pytest.mark.asyncio
+async def test_extract_uses_on_error_after_a_connection_error(monkeypatch):
+    calls = []
+
+    def reply(*_args):
+        calls.append(1)
+        raise ModelAPIError("gpt", "Connection error.")
+
+    agent = ExtractAgent(path=".metadata.kind", prompt="p", schema={"type": "string"}, on_error='"unknown"')
+    model = FunctionModel(reply, profile={"supports_json_schema_output": True})
+    monkeypatch.setattr(agent, "_agent", lambda _ctx, **kwargs: Agent(model, **kwargs))
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"))]
+
+    await agent.run(ctx)
+
+    assert ctx.items[0].metadata["kind"] == "unknown"
+    assert [error["error"] for error in ctx.metadata["step_errors"]] == ["ModelAPIError"]
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_extract_gives_up_on_a_model_that_does_not_answer(monkeypatch):
+    calls = []
+
+    async def never_answer(reader, writer):
+        calls.append(1)
+        await reader.read()
+        writer.close()
+
+    server = await asyncio.start_server(never_answer, "127.0.0.1", 0)
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+    monkeypatch.setenv("OPENAI_API_KEY", "none")
+    agent = ExtractAgent(model="openai-chat:gpt", timeout=1, path=".metadata.kind", prompt="p", schema={"type": "string"}, on_error=".error.message")
+    ctx = create_ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(b"content"))]
+
+    async with server, asyncio.timeout(10):
+        await PipelineRunner([agent]).run(ctx)
+
+    assert ctx.items[0].metadata["kind"] == "the model could not be reached"
+    assert len(calls) == 2

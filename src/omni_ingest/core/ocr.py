@@ -8,6 +8,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, TypeAlias, TypeVar
 from uuid import UUID, uuid4
 
+from pydantic import BaseModel, Field
+
 from .model import ByteContent, ResolvedResource
 
 if TYPE_CHECKING:
@@ -19,6 +21,14 @@ class Figure:
     content: ByteContent
     caption: str | None = None
     id: UUID = field(default_factory=uuid4)
+
+
+class LayoutBlock(BaseModel):
+    type: str
+    bbox: tuple[float, float, float, float] = Field(description="Page points, origin top left")
+    text: str = ""
+    image_id: str = ""
+    flags: list[dict[str, str]] = Field(default=[], description="Review flags of the block")
 
 
 class OcrOutputFormat(StrEnum):
@@ -53,6 +63,9 @@ class OcrBuilderParams:
     image_min_size: int | None = None
     extract_header_footer: bool = False
     deduplicate: bool = False
+    render_dpi: int | None = None
+    layout: bool = False
+    keep_failed: bool = False
 
 
 T = TypeVar("T", bound=ByteContent)

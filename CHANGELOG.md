@@ -2,6 +2,35 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Pipelines that use `parse_page`, `recover_figures` or `clean_figures` need `ocr` with `layout: true` after this change.
+
+### Added
+
+- `layout` and `render_dpi` on `ocr` (Mistral engines only). `layout` stores positioned blocks in item metadata, and a page whose call fails gets `ocr_error` instead of stopping the step.
+- `engine` on `recover_figures`. It adds missed drawings and text, rereads tables that do not fit the page, and writes `page_flags` and `prints_picture` on the page.
+- `bbox`, `role` and `label_of` on the blocks of `parse_page`, and `looks` on tables matched by `place_by_layout`.
+- `timeout` on every step that calls a model.
+
+### Changed
+
+- `parse_page` cuts the OCR layout instead of the page markdown, orders blocks by their position, and writes the page markdown again.
+- `recover_figures` and `clean_figures` work on the page `layout` and no longer edit the page markdown. A pipeline that has either without a later `aggregate_review_feedback` fails to load.
+- `place_by_layout` only puts figures into table cells. `parse_page` sets the reading order. A table must also overlap its grid to match.
+- `+` is no longer a default bullet. Every dash is a bullet. A printed label can end in punctuation other than `.` or `)`.
+- `parse_page` and `build_page` reject unknown options.
+- `decode_codes` escapes Markdown in text payloads, and reads a `code_kind` figure again from the page when its image has no code.
+- `extract` takes the `on_error` output on a timeout or a connection error too.
+- `mistralai` 3.9.0 or newer is required, and `httpx2` is a direct dependency.
+
+### Removed
+
+- `label_pattern` on `parse_page` and `build_page`, and `label_blocklist` on `parse_page`.
+- `covered_share` on `recover_figures`, and `contained_share` and the rule that dropped a figure containing a smaller one on `clean_figures`.
+- `converted_texts` in page metadata.
+- The `moved` and `located` counts of `place_by_layout`, and its flags `placement_no_text_layer`, `placement_no_match`, `placement_before_first_text`, `placement_after_last_text` and `placement_no_image`.
+
 ## [2.0.3rc1] - 2026-12-23
 
 This release is 2.0.3. It removes `page_image`, `box_of`, `after_of` and `drop_text_figures`, and changes the output of `decode_codes` and `build_page`. Finish or restart runs that 2.0.2 checkpointed before you upgrade: their items do not have the new item fields.

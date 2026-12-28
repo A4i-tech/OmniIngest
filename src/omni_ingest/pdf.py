@@ -3,7 +3,7 @@ from __future__ import annotations
 import ctypes
 import io
 import math
-import re
+import unicodedata
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
@@ -17,7 +17,6 @@ from pypdf.generic import ArrayObject, ByteStringObject, ContentStream, Dictiona
 
 Rect = tuple[float, float, float, float]
 Matrix = tuple[float, float, float, float, float, float]
-WORD = re.compile(r"\w+")
 
 
 def intersect(a: Rect, b: Rect) -> Rect:
@@ -50,18 +49,26 @@ def image_regions(page: Page, *, padding: float = 0, include_vector: bool = Fals
     return [intersect((r[0] - padding, r[1] - padding, r[2] + padding, r[3] + padding), page.rect) if padding else r for r in visible_regions(page, regions, clip=clip)]
 
 
-def _near(a: Rect, b: Rect, gap: float) -> bool:
+def is_letter_or_digit(char: str) -> bool:
+    return unicodedata.category(char)[0] in "LMN"
+
+
+def near(a: Rect, b: Rect, gap: float) -> bool:
     return a[0] <= b[2] + gap and b[0] <= a[2] + gap and a[1] <= b[3] + gap and b[1] <= a[3] + gap
 
 
-def _merge(boxes: list[Rect], gap: float) -> list[Rect]:
+def union(a: Rect, b: Rect) -> Rect:
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def merge_boxes(boxes: list[Rect], gap: float) -> list[Rect]:
     merged = True
     while merged:
         merged, out = False, list[Rect]()
         for b in boxes:
             for i, o in enumerate(out):
-                if _near(b, o, gap):
-                    out[i] = (min(o[0], b[0]), min(o[1], b[1]), max(o[2], b[2]), max(o[3], b[3]))
+                if near(b, o, gap):
+                    out[i] = union(o, b)
                     merged = True
                     break
             else:
@@ -81,8 +88,8 @@ def _cluster(boxes: list[Rect], gap: float) -> list[Rect]:
         while grown:
             grown = False
             for i in range(len(rects) - 1, 0, -1):
-                if _near(rects[i], first, gap):
-                    first = (min(first[0], rects[i][0]), min(first[1], rects[i][1]), max(first[2], rects[i][2]), max(first[3], rects[i][3]))
+                if near(rects[i], first, gap):
+                    first = union(first, rects[i])
                     del rects[i]
                     grown = True
         out.append(first)
@@ -108,8 +115,12 @@ def _oc_hidden(oc: Any, off: set[int], on: set[int], base_off: bool) -> bool:
     return bool(shown) and not visible
 
 
-def _within(e: Rect, box: Rect) -> bool:
+def within(e: Rect, box: Rect) -> bool:
     return box[0] - 0.5 <= e[0] and box[1] - 0.5 <= e[1] and e[2] <= box[2] + 0.5 and e[3] <= box[3] + 0.5
+
+
+def _has_curve(path: pdfium.PdfObject) -> bool:
+    return any(raw.FPDFPathSegment_GetType(raw.FPDFPath_GetPathSegment(path, i)) == raw.FPDF_SEGMENT_BEZIERTO for i in range(raw.FPDFPath_CountSegments(path)))
 
 
 def _lines(positions: Iterable[float]) -> int:
@@ -242,7 +253,7 @@ class _Redactor:
                     points += zip(operands[::2], operands[1::2], strict=False)
                 continue
             elif op in _PAINT or op == b"n":
-                if op == b"n" or clip or not points or not any(_within(self.box(points, s["ctm"]), r) for r in self.regions):
+                if op == b"n" or clip or not points or not any(within(self.box(points, s["ctm"]), r) for r in self.regions):
                     out += [*path, (operands, op)]
                 path, points, clip = [], [], False
                 continue
@@ -397,10 +408,14 @@ class Page:
                 out.append((o, stack[-1]))
         return out
 
-    def _path_boxes(self) -> list[Rect]:
+    def path_boxes(self) -> list[Rect]:
         # Like PyMuPDF, ignore paths that leave the page, such as a form's oversized background.
         boxes = (self._path_box(o, m) for o, m in self._nested(raw.FPDF_PAGEOBJ_PATH))
-        return [b for b in boxes if _within(b, self.rect)]
+        return [b for b in boxes if within(b, self.rect)]
+
+    def curve_boxes(self) -> list[Rect]:
+        paths = self._nested(raw.FPDF_PAGEOBJ_PATH)
+        return [self._path_box(o, m) for o, m in paths if _has_curve(o)]
 
     def _clip(self, obj: pdfium.PdfObject, m: Matrix) -> Rect:
         box = (-math.inf, -math.inf, math.inf, math.inf)
@@ -422,7 +437,7 @@ class Page:
         xs, ys = zip(*(_apply(m, x, y) for x in obj.get_bounds()[::2] for y in obj.get_bounds()[1::2]), strict=True)
         s = (width.value if stroke.value else 0) * math.hypot(m[0], m[1])  # PDFium inflates stroked bounds by the full width
         x0, y0, x1, y1 = min(xs) + s, min(ys) + s, max(xs) - s, max(ys) - s
-        if _within(self._box(x0, y0, x1, y1), self.rect):
+        if within(self._box(x0, y0, x1, y1), self.rect):
             return self._box(x0, y0, x1, y1)
         cx0, cy0, cx1, cy1 = self._clip(obj, m)  # PyMuPDF reports the visible part of a path that leaves the page
         return self._box(*(min(max(v, lo), hi) for v, lo, hi in ((x0, cx0, cx1), (y0, cy0, cy1), (x1, cx0, cx1), (y1, cy0, cy1))))
@@ -464,16 +479,21 @@ class Page:
         # PDFium types some image-painted shapes as shading objects, so count them as images
         return boxes + [self._box(*o.get_bounds()) for o in self._objects(raw.FPDF_PAGEOBJ_SHADING)]
 
-    def word_boxes(self) -> list[tuple[str, Rect]]:
-        textpage = self._page.get_textpage()
-        words = []
-        for match in WORD.finditer(textpage.get_text_range()):
-            boxes = [self._box(*textpage.get_charbox(index)) for index in range(match.start(), match.end())]
-            words.append((match.group().lower(), (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))))
-        return words
+    def glyph_boxes(self) -> list[Rect]:
+        text = self._page.get_textpage()
+        boxes = []
+        for i in range(text.count_chars()):
+            if not is_letter_or_digit(chr(raw.FPDFText_GetUnicode(text.raw, i))):
+                continue
+            if raw.FPDFTextObj_GetTextRenderMode(raw.FPDFText_GetTextObject(text.raw, i)) == raw.FPDF_TEXTRENDERMODE_INVISIBLE:
+                continue
+            box = self._box(*text.get_charbox(i))
+            if _overlaps(box, self.rect):
+                boxes.append(box)
+        return boxes
 
     def drawing_clusters(self) -> list[Rect]:
-        return _cluster(self._path_boxes(), 3)
+        return _cluster(self.path_boxes(), 3)
 
     def table_boxes(self) -> list[Rect]:
         return [box for box, _, _ in self.table_grids()]
@@ -482,7 +502,7 @@ class Page:
         h: list[Rect] = []
         v: list[Rect] = []
         for o, m in self._nested(raw.FPDF_PAGEOBJ_PATH):
-            if any(raw.FPDFPathSegment_GetType(raw.FPDFPath_GetPathSegment(o, i)) == raw.FPDF_SEGMENT_BEZIERTO for i in range(raw.FPDFPath_CountSegments(o))):
+            if _has_curve(o):
                 continue
             x0, y0, x1, y1 = self._path_box(o, m)
             if min(x1 - x0, y1 - y0) <= 2:
@@ -491,8 +511,8 @@ class Page:
                 h += [(x0, y0, x1, y0), (x0, y1, x1, y1)]
                 v += [(x0, y0, x0, y1), (x1, y0, x1, y1)]
         tables = []
-        for box in _merge(h + v, 1):
-            hs, vs = _merge([e for e in h if _within(e, box)], 1), _merge([e for e in v if _within(e, box)], 1)
+        for box in merge_boxes(h + v, 1):
+            hs, vs = merge_boxes([e for e in h if within(e, box)], 1), merge_boxes([e for e in v if within(e, box)], 1)
             # A grid line counts only when it crosses at least 3 lines of the other direction
             rows = [e[1] for e in hs if _lines(x[0] for x in vs if e[0] - 1 <= x[0] <= e[2] + 1 and x[1] - 1 <= e[1] <= x[3] + 1) >= 3]
             cols = [e[0] for e in vs if _lines(y[1] for y in hs if e[1] - 1 <= y[1] <= e[3] + 1 and y[0] - 1 <= e[0] <= y[2] + 1) >= 3]
