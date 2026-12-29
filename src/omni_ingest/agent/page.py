@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
+from html import escape
 from html.parser import HTMLParser
+from itertools import groupby
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -15,15 +17,21 @@ if TYPE_CHECKING:
 
 from ..core.content import page_items
 from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
-from ..core.ocr import LayoutBlock
+from ..core.ocr import HEADER_FOOTER, LayoutBlock
 from ..port.ocr import IMAGE_MARKER, image_marker
 from .layout import caption_pairs, reading_order
 
 HEADING = re.compile(r"(#{1,6})\s+(.+)")
+SEPARATOR_CELL = re.compile(r":?-+:?")
 BULLET = "*•◦▪●■◆"
 ROMAN = re.compile(r"[ivxIVX]{2,4}")
 MATH = re.compile(r"\$[^$]*\$")
 LITERAL_TAG = re.compile(r"<(?!/?(?:table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th)[\s/>]|/?(?:b|strong|i|em)/?>|br\s*/?>)", re.IGNORECASE)
+
+INLINE_MARKS = {
+    mark: re.compile(rf"<({tags})>(\s*)([^\s<](?:[^<]|<(?!/?(?:\1|t[dhr])\b))*?)(\s*)</\1>", re.IGNORECASE)
+    for mark, tags in (("*", "i|em"), ("**", "b|strong"))
+}
 
 
 def _is_bullet(marker: str, bullets: str) -> bool:
@@ -94,6 +102,8 @@ class _TableParser(HTMLParser):
         self.has_head = False
         self.in_cell = False
         self.outside = ""
+        for mark, pattern in INLINE_MARKS.items():
+            html = pattern.sub(rf"\2{mark}\3{mark}\4", html)
         self.feed(LITERAL_TAG.sub("&lt;", html))
         self.close()
 
@@ -173,9 +183,37 @@ def page_source(page: KnowledgeItem) -> ByteContent:
 
 
 def page_layout(page: KnowledgeItem) -> list[LayoutBlock]:
-    if "layout" not in page.metadata:
-        raise RuntimeError(f"Page {page.metadata['page']} ({page.id}) has no layout. Run ocr with layout: true first.")
     return [LayoutBlock.model_validate(block) for block in page.metadata["layout"]]
+
+
+def _line_kind(line: str) -> str:
+    line = line.strip()
+    if HEADING.fullmatch(line):
+        return "title"
+    if IMAGE_MARKER.fullmatch(line):
+        return "image"
+    return "table" if line.startswith("|") else "text" if line else ""
+
+
+def _html_table(lines: list[str]) -> str:
+    rows = [[escape(cell.strip()) for cell in line.strip().strip("|").split("|")] for line in lines]
+    if all(SEPARATOR_CELL.fullmatch(cell) for row in rows[1:2] for cell in row):
+        del rows[1:2]
+    head, *body = ["".join(f"<td>{cell}</td>" for cell in row) for row in rows]
+    return f"<thead><tr>{head}</tr></thead>" + "".join(f"<tr>{row}</tr>" for row in body)
+
+
+def markdown_layout(text: str) -> list[LayoutBlock]:
+    parts: list[tuple[str, str, str]] = []
+    for kind, group in groupby(text.splitlines(), _line_kind):
+        lines = list(group)
+        if kind == "image":
+            parts += [(kind, "", image_id) for image_id in IMAGE_MARKER.findall("\n".join(lines))]
+        elif kind == "title":
+            parts += [(kind, line, "") for line in lines]
+        elif kind:
+            parts.append((kind, _html_table(lines) if kind == "table" else "\n".join(lines), ""))
+    return [LayoutBlock(type=kind, bbox=(0, top, 1, top + 1), text=text, image_id=image_id) for top, (kind, text, image_id) in enumerate(parts)]
 
 
 class ReviewFlag(BaseModel):
@@ -259,7 +297,7 @@ class BlockDecision(BaseModel):
 class ListStyle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    bullets: str = Field(default=BULLET, min_length=1, description="Characters that start a bulleted list item, besides every dash")
+    bullets: str = Field(default=BULLET, min_length=1, description="Characters that start a bulleted list item, besides `-` and, in a block the OCR read as a list, any dash")
     blocks_key: str = Field(default="blocks", description="Metadata key of the page blocks")
 
 
@@ -269,8 +307,12 @@ class ParsePageAgent(ListStyle, Step):
         parsed = []
         ctx.progress(0, len(pages), "parsing pages")
         for done, item in enumerate(pages, 1):
-            layout = [block for block in page_layout(item) if block.image_id or block.text.strip()]
-            blocks = self._cut(layout)
+            has_layout = "layout" in item.metadata
+            layout = page_layout(item) if has_layout else markdown_layout(await item.text(ctx))
+            left_out = HEADER_FOOTER if "ocr_header" in item.metadata else ()
+            blocks = self._cut([block for block in layout if (block.image_id or block.text.strip()) and block.type not in left_out])
+            if not has_layout:
+                blocks = [block.model_copy(update={"bbox": []}) for block in blocks]
             text = "\n\n".join(map(self._markdown, blocks))
             parsed.append((item, blocks, ByteContent.from_text(text, "text/markdown", item.content.encoding)))
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
@@ -416,6 +458,8 @@ class BuildPageAgent(ListStyle, Step):
                         continue
                     if target not in figure_ids:
                         label_ignored[block["id"]] = _flag("label_ignored_target", f"label ignored: {target} is not a figure block")
+                    elif decisions_by_id[target].action == "drop":
+                        label_ignored[block["id"]] = _flag("label_ignored_dropped", f"label ignored: figure {target} is dropped")
                     elif block["type"] not in ("paragraph", "heading"):
                         label_ignored[block["id"]] = _flag("label_ignored_type", f"label ignored: a {block['type']} cannot label a figure")
                     else:

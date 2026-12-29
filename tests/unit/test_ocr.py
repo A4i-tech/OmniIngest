@@ -16,6 +16,7 @@ from PIL import Image
 from pydantic import SecretStr
 
 from omni_ingest.agent.document import OcrAgent
+from omni_ingest.agent.page import ParsePageAgent
 from omni_ingest.core.model import ByteContent, KnowledgeItem
 from omni_ingest.core.ocr import OcrBuilderParams, OcrOutputFormat
 from omni_ingest.core.pipeline import IngestionContext
@@ -205,12 +206,26 @@ async def test_layout_boxes_are_page_points(resources_dir, name, expected, size)
 async def test_page_text_is_the_block_texts_in_order():
     image = SimpleNamespace(id="img-0.jpeg", image_base64="data:image/jpeg;base64,aGk=", top_left_x=0, top_left_y=0, bottom_right_x=5, bottom_right_y=5)
     blocks = [_block("header", "Unit 1"), _block("image", "![img-0.jpeg](img-0.jpeg)", image_id="img-0.jpeg"), _block("table", "<table><tr><td>4</td></tr></table>"), _block("footer", "12")]
-    [page, figure], [call] = await _azure(_reply(blocks, "other", [image]), layout=True, extract_images=True)
+    [page, figure], [call] = await _azure(_reply(blocks, "other", [image]), layout=True, keep_failed=True, extract_images=True)
 
     assert call["include_blocks"] is True and call["table_format"] == "html" and call["timeout_ms"] == 120_000
     assert page.content.data.decode() == f'Unit 1\n\n<image id="{figure.id}"/>\n\n<table><tr><td>4</td></tr></table>\n\n12'
     assert [(b["type"], b["text"], b["image_id"]) for b in page.metadata["layout"]] == [
         ("header", "Unit 1", ""), ("image", "", str(figure.id)), ("table", "<table><tr><td>4</td></tr></table>", ""), ("footer", "12", "")]
+
+
+async def test_extract_header_footer_keeps_the_header_and_footer_blocks_out_of_the_text():
+    reply = _reply([_block("header", "Unit 1"), _block("text", "Body"), _block("footer", "12")])
+    reply.header, reply.footer = "Unit 1", "12"
+
+    [page], _ = await _azure(reply, layout=True, extract_header_footer=True)
+
+    assert (page.content.data.decode(), page.metadata["ocr_header"], page.metadata["ocr_footer"]) == ("Body", "Unit 1", "12")
+    assert [block["type"] for block in page.metadata["layout"]] == ["header", "text", "footer"]
+    ctx = _ctx()
+    ctx.items = [page]
+    await ParsePageAgent().run(ctx)
+    assert (await page.text(ctx), [block["text"] for block in page.metadata["blocks"]]) == ("Body", ["Body"])
 
 
 @pytest.mark.parametrize("blocks", [None, []])
@@ -282,20 +297,20 @@ async def test_repetitive_print_is_not_a_loop(text):
     "<table>" + "<tr><td>Correct</td></tr>" * 2000 + "</table>",
 ], ids=["formula", *WORDS, "rows"])
 async def test_a_loop_is_found_in_any_script(text):
-    [page], calls = await _azure(_reply([_block("text", text)]), layout=True)
+    [page], calls = await _azure(_reply([_block("text", text)]), layout=True, keep_failed=True)
 
     assert len(calls) == 2 and "repeats" in page.metadata["ocr_error"]
 
 
 async def test_a_loop_that_is_only_in_the_markdown_is_found():
-    [page], calls = await _azure(_reply([_block("text", "fine")], LOOP), layout=True)
+    [page], calls = await _azure(_reply([_block("text", "fine")], LOOP), layout=True, keep_failed=True)
 
     assert len(calls) == 2 and "repeats" in page.metadata["ocr_error"]
 
 
 async def test_a_good_second_reply_replaces_a_loop():
     replies = iter([_reply([_block("table", LOOP)]), _reply([_block("text", "fine")])])
-    [page], calls = await _azure(lambda _: next(replies), layout=True)
+    [page], calls = await _azure(lambda _: next(replies), layout=True, keep_failed=True)
 
     assert len(calls) == 2 and page.content.data == b"fine"
 
@@ -307,7 +322,7 @@ async def test_two_read_timeouts_end_the_call():
         calls.append(call)
         return httpx2.ReadTimeout("slow")
 
-    [page], _ = await _azure(reply, layout=True)
+    [page], _ = await _azure(reply, layout=True, keep_failed=True)
 
     assert len(calls) == 2 and page.metadata["ocr_error"] == "ReadTimeout: slow"
 
@@ -321,7 +336,7 @@ async def test_a_lost_connection_is_tried_again_after_a_growing_delay(monkeypatc
 
     monkeypatch.setattr(asyncio, "sleep", record)
     replies = iter([httpx2.ConnectError("down")] * 3 + [_reply([_block("text", "fine")])])
-    [page], calls = await _azure(lambda _: next(replies), layout=True)
+    [page], calls = await _azure(lambda _: next(replies), layout=True, keep_failed=True)
     assert page.content.data == b"fine" and len(calls) == 4
     assert len(delays) == 3 and delays == sorted(set(delays))
 
@@ -338,7 +353,7 @@ async def test_a_failed_page_keeps_its_source_and_names_the_error(error, caplog)
         return error if _picture_size(call) == (300, 300) else _reply([_block("text", "fine")])
 
     with caplog.at_level(logging.WARNING):
-        [first, second], _ = await _azure(reply, [good, bad], layout=True, render_dpi=72, keep_source=True)
+        [first, second], _ = await _azure(reply, [good, bad], layout=True, keep_failed=True, render_dpi=72, keep_source=True)
 
     assert first.content.data == b"fine" and "ocr_error" not in first.metadata
     assert second.metadata["ocr_error"] and second.metadata["layout"] == []
@@ -355,6 +370,37 @@ async def test_a_wrong_key_or_address_always_raises(status):
 async def test_an_unknown_block_type_fails_the_page_and_is_named():
     box = {"top_left_x": 0, "top_left_y": 0, "bottom_right_x": 9, "bottom_right_y": 9, "content": "x"}
     reply = OCRPageObject.model_validate({"index": 0, "markdown": "x", "images": [], "dimensions": {"dpi": 72, "width": 100, "height": 100}, "blocks": [{"type": "hologram", **box}]})
-    [page], _ = await _azure(reply, layout=True)
+    [page], _ = await _azure(reply, layout=True, keep_failed=True)
 
     assert page.metadata["ocr_error"].startswith("UnusableReplyError") and "hologram" in page.metadata["ocr_error"]
+
+
+async def test_a_failed_page_is_flagged_and_counted():
+    client = FakeClient([])
+
+    async def process(**kwargs):
+        raise httpx2.ReadTimeout("slow")
+
+    client.ocr.process_async = process
+    ctx = _ctx()
+    ctx.items = [KnowledgeItem(content=ByteContent.from_bytes(_pdf(), "application/pdf"), metadata={"page": 1})]
+    with patch("omni_ingest.port.ocr.settings") as s, patch("omni_ingest.port.ocr.MistralAzure", lambda **_: client):
+        s.mistral_ocr_api_key, s.mistral_ocr_endpoint, s.mistral_ocr_model = SecretStr("k"), "https://example.com/", "m"
+        result = await OcrAgent(engine="azure_mistral", layout=True, keep_failed=True).run(ctx)
+
+    assert result.metadata["failed"] == 1
+    assert [(flag["code"], flag["step"]) for flag in ctx.items[0].metadata["page_flags"]] == [("ocr_failed", "ocr")]
+
+
+async def test_a_reply_without_page_dimensions_is_a_failed_page():
+    reply = _reply([_block("text", "fine")])
+    reply.dimensions = None
+
+    [page], calls = await _azure(reply, layout=True, keep_failed=True)
+
+    assert len(calls) == 2 and "no page dimensions" in page.metadata["ocr_error"]
+
+
+async def test_layout_alone_stops_at_a_failed_page():
+    with pytest.raises(httpx2.ReadTimeout):
+        await _azure(httpx2.ReadTimeout("slow"), layout=True)

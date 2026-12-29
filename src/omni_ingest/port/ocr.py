@@ -35,7 +35,7 @@ from omni_ingest.parser import read_resources
 
 from ..core.config import settings
 from ..core.model import AgentMixin, ByteContent
-from ..core.ocr import Figure, LayoutBlock, Ocr, OcrBuilderParams, OcrFactory, OcrOutputFormat, simple
+from ..core.ocr import HEADER_FOOTER, Figure, LayoutBlock, Ocr, OcrBuilderParams, OcrFactory, OcrOutputFormat, simple
 from ..core.tracing import model_span, record_output, trace_scope
 from ..pdf import PDFIUM, Pdf, Rect
 
@@ -46,6 +46,7 @@ INLINE_MATH = re.compile(r"(?<!\\)\\\((.+?)\\\)", re.DOTALL)
 DISPLAY_MATH = re.compile(r"(?<!\\)\\\[(.+?)\\\]", re.DOTALL)
 EMPTY_IMAGE = re.compile(r"!\[[^\]]*\]\(\s*\)[^\S\n]*")
 MAX_PICTURE_SIDE = 2400
+TEXT_ONLY_ENGINES = ("azure_di", "llm", "sarvam")
 LINE_LOOP_MIN_CHARS = 2000
 PAGE_LOOP_MIN_CHARS = 10_000
 LOOP_MAX_RATIO = 0.12
@@ -260,6 +261,8 @@ def clean_text(text: str) -> str:
 
 
 def _page_points(box, page, rect: Rect) -> Rect:
+    if page.dimensions is None:
+        raise UnusableReplyError("The OCR reply has no page dimensions, so its blocks cannot be placed on the page")
     x, y = rect[2] / page.dimensions.width, rect[3] / page.dimensions.height
     return (round(box.top_left_x * x, 3), round(box.top_left_y * y, 3), round(box.bottom_right_x * x, 3), round(box.bottom_right_y * y, 3))
 
@@ -308,7 +311,8 @@ def _mistral_page(page, params: OcrBuilderParams, seen: dict[str, UUID], rect: R
             type=block.type, bbox=_page_points(block, page, rect),
             text="" if image_id else convert(block.content), image_id=str(image_id or ""),
         ))
-    texts = (image_marker(block.image_id) if block.image_id else block.text for block in blocks)
+    in_text = (block for block in blocks if not (params.extract_header_footer and block.type in HEADER_FOOTER))
+    texts = (image_marker(block.image_id) if block.image_id else block.text for block in in_text)
     return "\n\n".join(text for text in texts if text), figures, blocks
 
 

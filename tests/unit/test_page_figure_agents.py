@@ -9,6 +9,8 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 import pytest
 from PIL import Image
+from pydantic_ai import Agent
+from pydantic_ai.models.test import TestModel
 
 from omni_ingest.agent import figure as figure_module
 from omni_ingest.agent.document import OcrAgent
@@ -19,6 +21,7 @@ from omni_ingest.core.model import ByteContent, KnowledgeItem, ResolvedResource,
 from omni_ingest.core.ocr import LayoutBlock, OcrOutputFormat
 from omni_ingest.core.pipeline import IngestionContext, PipelineRunner, create_pipeline_from_config, get_step_class
 from omni_ingest.pdf import PDFIUM, Pdf
+from omni_ingest.port import ocr as ocr_port
 
 
 def create_ctx(items):
@@ -344,7 +347,8 @@ async def test_build_page_writes_a_dash_bullet_as_an_empty_label():
     ("<table><tr><th>A</th><td>1</td></tr></table>", [], [["A", "1"]]),
     ('<table><td colspan="x">A</td><td colspan="0">1</td></table>', [], [["A", "1"]]),
     ('<table><tr><td rowspan="2">A</td><td>1</td><td rowspan="2">B</td></tr><tr><td>2</td></tr></table>', [], [["A", "1", "B"], ["", "2", ""]]),
-    ("<table><tr><td>a<br/>b <b>c</b> &amp; x<sup>2</sup></td><td>$a<b$</td></tr></table>", [], [["a b c & x<sup>2</sup>", "$a<b$"]]),
+    ("<table><tr><td>a<br/>b <b>c</b> &amp; x<sup>2</sup></td><td>$a<b$</td></tr></table>", [], [["a b **c** & x<sup>2</sup>", "$a<b$"]]),
+    ("<table><tr><td>x <strong>a<sup>2</sup> </strong>y</td><td><b><i>c</i></b><b> </b></td><td><b>d</td><td><em>e<br/>f</em></td></tr></table>", [], [["x **a<sup>2</sup>** y", "***c***", "d", "*e f*"]]),
     ("<table><tr><td>a<b and b<c</td><td>$0<b < 5$</td><td>$x<i /2$</td><td>a<br />b</td></tr></table>", [], [["a<b and b<c", "$0<b < 5$", "$x<i /2$", "a b"]]),
 ])
 async def test_an_html_table_keeps_every_cell(html, header, rows):
@@ -1538,9 +1542,9 @@ async def test_recover_figures_keeps_the_whole_box_of_an_image_that_runs_off_the
 
 async def test_parse_page_writes_nothing_when_a_later_page_fails():
     good = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": 1, "layout": _layout_of("Body.")})
-    bad = KnowledgeItem(content=ByteContent.from_bytes(b"Body.", content_type="text/markdown"), metadata={"page": 2})
+    bad = KnowledgeItem(content=ByteContent.from_bytes(b"\xff", content_type="text/markdown"), metadata={"page": 2})
 
-    with pytest.raises(RuntimeError, match=r"Page 2 .* has no layout\. Run ocr with layout: true first\."):
+    with pytest.raises(ValueError, match="Page 2"):
         await ParsePageAgent().run(create_ctx([good, bad]))
 
     assert "blocks" not in good.metadata
@@ -2117,12 +2121,19 @@ async def test_clean_figures_writes_a_text_figure_into_the_layout(crop, kind, te
     assert [flag["code"] for flag in block["flags"]] == ["written_from_figure"]
 
 
-@pytest.mark.parametrize("extra, message", [({"bbox": None}, "no bbox"), ({"page_dimensions": None}, "page_dimensions"), ({"page_dimensions": {"dpi": 144}}, r"page_dimensions\.width")])
-def test_a_figure_position_needs_a_bbox_and_a_page_width(extra, message):
+@pytest.mark.parametrize("extra, message", [({"bbox": None}, "no bbox"), ({"page_dimensions": None}, "page_dimensions"), ({"page_dimensions": {"dpi": 0}}, r"page_dimensions\.width or dpi")])
+def test_a_figure_position_needs_a_bbox_and_a_page_size(extra, message):
     figure = KnowledgeItem(content=ByteContent(), metadata={"page": 1, "bbox": [0, 0, 10, 10], "page_dimensions": {"width": 1200}, **extra})
 
     with pytest.raises(RuntimeError, match=message):
         figure_module._points(figure, 600)
+
+
+@pytest.mark.parametrize("dimensions", [{"width": 1200}, {"dpi": 144}])
+def test_a_figure_position_is_read_from_the_page_width_or_the_dpi(dimensions):
+    figure = KnowledgeItem(content=ByteContent(), metadata={"page": 1, "bbox": [0, 0, 10, 10], "page_dimensions": dimensions})
+
+    assert figure_module._points(figure, 600) == (0, 0, 5, 5)
 
 
 def _placed_text(block_id, text):
@@ -2218,6 +2229,17 @@ async def test_aggregate_review_feedback_joins_flag_reasons_in_order():
 
     block = page.metadata["remediation"]["blocks"][0]
     assert (block["review_needed"], block["review_reason"], block["flags"]) == (True, "first; second", flags)
+
+
+async def test_aggregate_review_feedback_counts_a_page_whose_ocr_failed_and_leaves_its_flags_on_the_page():
+    page_flags = [{"code": "ocr_failed", "reason": "no text", "step": "ocr"}]
+    page = _flagged_page()
+    page.metadata["page_flags"] = list(page_flags)
+
+    result = await AggregateReviewFeedbackAgent().run(create_ctx([page]))
+
+    assert result.metadata == {"flagged": 1}
+    assert page.metadata["page_flags"] == page_flags and page.metadata["remediation"]["blocks"] == []
 
 
 async def test_aggregate_review_feedback_clears_a_block_without_flags():
@@ -2447,6 +2469,7 @@ async def test_build_page_names_the_page_of_a_bad_list_labels_entry(entry):
 
 @pytest.mark.parametrize("step, config", [
     (ParsePageAgent, {"bullets": ""}),
+    (DecodeCodesAgent, {"link_tet": "{caption}"}),
     (BuildPageAgent, {"label_pattern": "Q"}),
     (ParsePageAgent, {"label_blocklist": ["Q."]}),
     (CleanFiguresAgent, {"contained_share": 0}),
@@ -2475,7 +2498,7 @@ async def test_decode_codes_writes_a_qr_payload_that_is_not_a_web_address_as_tex
 
 
 def test_a_removed_step_says_what_replaces_it():
-    with pytest.raises(ValueError, match="page_image was removed in 3.0.0. Set keep_source: true on ocr."):
+    with pytest.raises(ValueError, match="page_image was removed in 2.0.3. Set keep_source: true on ocr."):
         get_step_class("page_image")
 
 
@@ -2489,3 +2512,180 @@ async def test_place_by_layout_reports_progress():
     await PlaceByLayoutAgent().run(ctx)
 
     assert steps == [(0, 1), (1, 1)]
+
+
+def _page_without_layout(text, pdf=None):
+    page = KnowledgeItem(content=ByteContent.from_text(text, "text/markdown"), metadata={"page": 1})
+    page.original_content = ByteContent.from_bytes(pdf or _pdf_with_images([]), "application/pdf")
+    return page
+
+
+def _figure_on(page, bbox=(50, 50, 250, 250), **metadata):
+    return KnowledgeItem(content=ByteContent.from_bytes(_png(), "image/png"), metadata={"kind": "image", "page": 1, "parent_id": str(page.id), "bbox": list(bbox), "bbox_unit": "pt", **metadata})
+
+
+async def test_the_default_engine_runs_recover_figures_and_clean_figures(monkeypatch):
+    monkeypatch.setattr(ocr_port._DefaultAgentMixin, "_agent", lambda self, ctx: Agent(TestModel(custom_output_text="Second one")))
+    page = _page_without_layout("", _text_pdf([(50, 100, "First paragraph"), (50, 300, "Second one")]))
+    figure = _figure_on(page, recovered=True)
+    image = LayoutBlock(type="image", bbox=(300, 500, 400, 600), image_id=str(figure.id))
+    page.metadata["layout"] = [READ_LINE.model_dump(), image.model_dump()]
+    ctx = create_ctx([page, figure])
+
+    assert "engine" not in RecoverFiguresAgent().model_fields_set
+    await RecoverFiguresAgent().run(ctx)
+    await CleanFiguresAgent().run(ctx)
+
+    text, added = page.metadata["layout"]
+    assert (text["text"], added["text"], [flag["code"] for flag in added["flags"]]) == ("First paragraph", "Second one", ["recovered_text"])
+    assert 280 < added["bbox"][1] < 300 and added["bbox"][2] > 100
+    assert ctx.items == [page]
+
+
+async def test_parse_page_reads_the_markdown_of_a_page_without_a_layout():
+    page = _page_without_layout('# Title\n## Part\nBody one.\nBody two.\n\n- one\n    - two\n\n<image id="i1"/>\n<image id="i2"/>\n\n| A | B |\n|---|---|\n| 1 < 2 | b |\n\nLast.')
+    ctx = create_ctx([page])
+
+    await ParsePageAgent().run(ctx)
+
+    blocks = page.metadata["blocks"]
+    assert [block["type"] for block in blocks] == ["heading", "heading", "paragraph", "list", "figure", "figure", "table", "paragraph"]
+    assert (blocks[3]["items"], blocks[3]["depths"], blocks[6]["header"], blocks[6]["rows"]) == (["one", "two"], [0, 1], ["A", "B"], [["1 < 2", "b"]])
+    assert all(block["bbox"] == [] for block in blocks) and "layout" not in page.metadata
+    page.metadata["decisions"] = [{"id": block["id"], "action": "keep"} for block in blocks]
+    await BuildPageAgent().run(ctx)
+    assert len(page.metadata["remediation"]["blocks"]) == 8
+
+
+async def test_recover_figures_adds_markers_to_a_page_without_a_layout():
+    page = _page_without_layout("Body.", _pdf_with_images([(50, 50, 250, 250), (300, 300, 500, 500)]))
+    known = _figure_on(page)
+    ctx = create_ctx([page, known])
+
+    await RecoverFiguresAgent().run(ctx)
+
+    [added] = ctx.items[2:]
+    assert page.metadata["recovered_figures"] == [str(added.id)] and added.metadata["recovered"]
+    assert await page.text(ctx) == f'Body.\n\n<image id="{added.id}"/>'
+
+
+async def test_recover_figures_does_not_add_a_background_behind_a_known_figure():
+    page = _page_without_layout("Body.", _pdf_with_images([(20, 20, 500, 500)]))
+    known = _figure_on(page)
+    ctx = create_ctx([page, known])
+
+    await RecoverFiguresAgent().run(ctx)
+
+    assert ctx.items == [page, known] and page.metadata["recovered_figures"] == []
+
+
+async def test_recover_figures_does_not_add_a_picture_again_that_an_image_item_covers():
+    page = _page_without_layout("Body.", _pdf_with_images([(50, 50, 250, 250), (300, 300, 500, 500)]))
+    page.metadata["layout"] = [_text_block("Body.", 20, 770, 580, 20).model_dump()]
+    known = _figure_on(page)
+    ctx = create_ctx([page, known])
+
+    await RecoverFiguresAgent().run(ctx)
+
+    [added] = ctx.items[2:]
+    assert [round(value) for value in added.metadata["bbox"]] == [300, 300, 500, 500]
+    assert [block["image_id"] for block in page.metadata["layout"][1:]] == [str(added.id)]
+
+
+@pytest.mark.parametrize(("engine", "start"), [("llm", b"\x89PNG"), ("azure_mistral", b"%PDF")])
+async def test_recover_figures_sends_a_picture_to_an_engine_that_only_returns_text(engine, start):
+    page = _page_without_layout("", _text_pdf([(50, 100, "First paragraph"), (50, 300, "Second one")]))
+    page.metadata["layout"] = [READ_LINE.model_dump()]
+    ctx, calls = create_ctx([page]), []
+    _crop_ocr(ctx, [("text", "Second one")], calls)
+
+    await RecoverFiguresAgent(engine=engine).run(ctx)
+
+    [(_, _, _, crop)] = calls
+    assert crop.startswith(start)
+
+
+@pytest.mark.parametrize(("reply", "text", "flags"), [
+    (b"Body.", "Body.\n\n", []),
+    (b"brand new words", "Body.\n\nbrand new words", ["written_from_figure"]),
+    (None, None, ["figure_ocr_failed"]),
+])
+async def test_clean_figures_edits_the_text_of_a_page_without_a_layout(reply, text, flags):
+    page = _page_without_layout("")
+    figure = _figure_on(page, figure_kind={"kind": "text_only"})
+    page.content = ByteContent.from_text(f'Body.\n\n<image id="{figure.id}"/>', "text/markdown")
+    ctx = create_ctx([page, figure])
+
+    def factory(engine, params):
+        async def ocr(contents):
+            async for content in contents:
+                if reply is None:
+                    content.metadata["ocr_error"] = "ReadTimeout: "
+                yield content, content if reply is None else ByteContent.from_bytes(reply, "text/markdown")
+
+        return ocr
+
+    ctx.ocr_factory = factory
+    before = await page.text(ctx)
+    await CleanFiguresAgent(engine="fake", drop_kinds=["text_only"]).run(ctx)
+
+    assert await page.text(ctx) == (before if text is None else text)
+    assert [flag["code"] for flag in page.metadata.get("page_flags", [])] == flags
+    assert (figure in ctx.items) == (reply is None)
+
+
+async def test_place_by_layout_matches_a_table_that_has_no_position():
+    blocks = [{**_table_block(), "bbox": []}, _figure_block("b2")]
+    grid = ((0, 0, 200, 400), [0, 100, 200, 300, 400], [0, 100, 200])
+
+    placed, unmatched = PlaceByLayoutAgent._place_in_tables(blocks, blocks[:1], [grid], {}, [[]])
+
+    assert (placed, unmatched) == (0, 0)
+
+
+async def test_recover_figures_keeps_images_that_it_does_not_replace():
+    page = _page_without_layout("")
+    page.metadata["layout"] = []
+    image = _figure_on(page)
+    ctx = create_ctx([page, image])
+
+    await RecoverFiguresAgent().run(ctx)
+
+    assert ctx.items == [page, image]
+
+
+async def test_a_failed_second_reading_is_named_in_the_flag():
+    lines = [(50, 100, "First paragraph"), (50, 300, "Second one")]
+    _, _, failed = await _recover_text(lines, [READ_LINE])
+    _, _, empty = await _recover_text(lines, [READ_LINE], [])
+
+    assert "the OCR call for it failed" in failed[0]["reason"]
+    assert "the OCR call for it failed" not in empty[0]["reason"]
+
+
+async def test_recover_figures_reads_the_crops_with_the_given_concurrency():
+    page = _page_without_layout("", _text_pdf([(50, 300, "Second one")]))
+    page.metadata["layout"] = []
+    ctx = create_ctx([page])
+    seen = []
+
+    def factory(engine, params):
+        seen.append(params.concurrency)
+
+        async def ocr(contents):
+            async for content in contents:
+                yield content, content
+
+        return ocr
+
+    ctx.ocr_factory = factory
+    await RecoverFiguresAgent(concurrency=2).run(ctx)
+
+    assert seen == [2]
+
+
+async def test_build_page_keeps_and_flags_the_label_of_a_dropped_figure():
+    metadata = await _build_page('<image id="f1"/>\n\nFig. 3', [("b1", "drop", "decorative"), ("b2", "keep", "", "b1")], recovered=["f1"])
+
+    [block] = metadata["remediation"]["blocks"]
+    assert (block["text"], [flag["code"] for flag in block["flags"]]) == ("Fig. 3", ["label_ignored_dropped"])

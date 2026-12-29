@@ -2,26 +2,38 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [2.1.0rc1] - 2026-12-29
 
-Pipelines that use `parse_page`, `recover_figures` or `clean_figures` need `ocr` with `layout: true` after this change.
+`parse_page`, `recover_figures` and `clean_figures` work on the positioned blocks that `ocr` stores with `layout: true`, and on the page markdown when a page has none. See "Migration" below before you upgrade.
+
+### Migration
+
+- Delete `label_pattern`, `label_blocklist`, `covered_share` and `contained_share` from the pipeline. They were only in 2.0.3rc1 and now fail at load. Printed labels are recognised without a pattern.
+- Delete unknown options from `parse_page`, `build_page`, `recover_figures` and `decode_codes`. They were ignored and now fail at load.
+- To keep `+` as a bullet, set `bullets: "+*•◦▪●■◆"` on `parse_page` and `build_page`. `-` is always a bullet, also when `bullets` does not have it.
+- `place_by_layout` no longer moves a figure between text blocks. For figures in reading order, set `layout: true` and `keep_source: true` on `ocr`, with a Mistral engine and one-page PDF items. Without a layout a recovered figure stays at the end of the page.
+- `recover_figures` calls the OCR engine on a page with a layout. Set `engine` on it and on `clean_figures` when `settings.default_ocr_engine` is not the one you want.
+- `mistralai` 3.9.0 or newer is required, up a major version from 2.10.1. If your project pins `mistralai` below 3.9.0 or uses it directly, move that code to version 3 first.
+- Read `page_flags` of each page. `aggregate_review_feedback` counts the pages with an `ocr_failed` entry in its result, but does not copy `page_flags`.
+- Set `keep_failed: true` on `ocr` to continue when a page cannot be read. Without it a failed call stops the step, also with `layout: true`.
 
 ### Added
 
-- `layout` and `render_dpi` on `ocr` (Mistral engines only). `layout` stores positioned blocks in item metadata, and a page whose call fails gets `ocr_error` instead of stopping the step.
-- `engine` on `recover_figures`. It adds missed drawings and text, rereads tables that do not fit the page, and writes `page_flags` and `prints_picture` on the page.
+- `layout`, `render_dpi` and `keep_failed` on `ocr` (Mistral engines only). `layout` stores positioned blocks in item metadata. With `keep_failed`, a page whose call fails gets `ocr_error` and an `ocr_failed` entry in `page_flags` instead of stopping the step. The step result counts such pages under `failed`. `keep_failed` also gives each call a 120 second limit and rejects a reply that repeats the same text over and over.
+- `engine` and `concurrency` on `recover_figures`. On a page with a layout it adds missed drawings and text, rereads tables that do not fit the page, and writes `page_flags` and `prints_picture` on the page.
 - `bbox`, `role` and `label_of` on the blocks of `parse_page`, and `looks` on tables matched by `place_by_layout`.
-- `timeout` on every step that calls a model.
+- `timeout` on `text`, `prompt` and `extract`.
+- `label_ignored_dropped` on a block that labels a dropped figure. `build_page` keeps the block, where it lost its text before.
 
 ### Changed
 
-- `parse_page` cuts the OCR layout instead of the page markdown, orders blocks by their position, and writes the page markdown again.
-- `recover_figures` and `clean_figures` work on the page `layout` and no longer edit the page markdown. A pipeline that has either without a later `aggregate_review_feedback` fails to load.
+- `parse_page` cuts the OCR layout when the page has one and orders blocks by their position. It always writes the page markdown again. A paragraph followed by list lines becomes a paragraph and a list.
+- `recover_figures` and `clean_figures` work on the page `layout` and edit the page markdown only when there is none. `clean_figures` then writes the text of a figure at its marker, where it put the text of a recovered figure at the top of the page before, and flags it in `page_flags`.
 - `place_by_layout` only puts figures into table cells. `parse_page` sets the reading order. A table must also overlap its grid to match.
-- `+` is no longer a default bullet. Every dash is a bullet. A printed label can end in punctuation other than `.` or `)`.
-- `parse_page` and `build_page` reject unknown options.
+- `+` is no longer a default bullet. `-` is always a bullet, and every other dash is one in a block the OCR read as a list. A printed label can end in punctuation other than `.` or `)`.
+- `parse_page`, `build_page`, `recover_figures` and `decode_codes` reject unknown options.
 - `decode_codes` escapes Markdown in text payloads, and reads a `code_kind` figure again from the page when its image has no code.
-- `extract` takes the `on_error` output on a timeout or a connection error too.
+- `extract` takes the `on_error` output on a timeout or a connection error too, and `message` names which it was.
 - `mistralai` 3.9.0 or newer is required, and `httpx2` is a direct dependency.
 
 ### Removed

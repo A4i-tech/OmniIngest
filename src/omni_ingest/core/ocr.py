@@ -31,6 +31,9 @@ class LayoutBlock(BaseModel):
     flags: list[dict[str, str]] = Field(default=[], description="Review flags of the block")
 
 
+HEADER_FOOTER = ("header", "footer")
+
+
 class OcrOutputFormat(StrEnum):
     # TODO: This ought to be a proper data class instead of this hacky enum. It stays enum
     # because making this a proper extendable reegistry confuses the implementation boundry

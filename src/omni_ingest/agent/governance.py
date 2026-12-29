@@ -61,6 +61,7 @@ class AggregateReviewFeedbackAgent(BaseModel, Step):
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         merged = 0
         for item in ctx.items:
+            merged += any(flag["code"] == "ocr_failed" for flag in item.metadata.get("page_flags") or [])
             blocks = (item.metadata.get("remediation") or {}).get("blocks") or []
             for owner, holder in [(f"page {item.metadata.get('page')} block {block.get('id')}", block) for block in blocks] + [(f"item {item.id}", item.metadata.get("accessibility"))]:
                 if not isinstance(holder, dict) or "flags" not in holder:

@@ -109,7 +109,7 @@ class IngestionContext(Generic[ResourceT]):  # noqa: UP046
             event.publish(event.PipelineStepProgressEvent(run_id=self.run_id, tenant_id=self.tenant_id, step_name=step_name, step=step, completed=completed, total=total, message=message))
 
 
-FLAG_WRITING_STEPS = {"recover_figures", "clean_figures", "build_page", "place_by_layout", "decode_codes"}
+FLAG_WRITING_STEPS = {"build_page", "place_by_layout", "decode_codes"}
 AGGREGATE_STEP = "aggregate_review_feedback"
 REMOVED_STEPS = {"page_image": "Set keep_source: true on ocr.", "drop_text_figures": "Use clean_figures."}
 StepFactory: TypeAlias = dict[str, type[Step]]
@@ -387,7 +387,7 @@ def get_step_class(id: str, factory: StepFactory | None = None) -> type[Step]:
     factory = factory or _STEP_FACTORY
     if id not in factory:
         if id in REMOVED_STEPS:
-            raise ValueError(f"{id} was removed in 3.0.0. {REMOVED_STEPS[id]}")
+            raise ValueError(f"{id} was removed in 2.0.3. {REMOVED_STEPS[id]}")
         raise ValueError(f"Step {id} not found")
     return factory[id]
 

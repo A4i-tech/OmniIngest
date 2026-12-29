@@ -592,5 +592,5 @@ async def test_extract_gives_up_on_a_model_that_does_not_answer(monkeypatch):
     async with server, asyncio.timeout(10):
         await PipelineRunner([agent]).run(ctx)
 
-    assert ctx.items[0].metadata["kind"] == "the model could not be reached"
+    assert ctx.items[0].metadata["kind"] == "the model call timed out"
     assert len(calls) == 2

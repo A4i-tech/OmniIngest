@@ -9,7 +9,7 @@ import logging
 import re
 import string
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 from urllib.parse import quote, urlsplit
 
@@ -26,13 +26,14 @@ from ..core.content import page_items
 from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import LayoutBlock, OcrBuilderParams, OcrOutputFormat
 from ..pdf import PDFIUM, Page, Pdf, Rect, area, image_regions, intersect, is_letter_or_digit, merge_boxes, near, union, visible_regions, within
-from ..port.ocr import clean_text, replace_marker
+from ..port.ocr import IMAGE_MARKER, TEXT_ONLY_ENGINES, clean_text, image_marker, replace_marker
 from .document import figure_item
 from .layout import belongs_under
-from .page import PageBlock, ReviewFlag, is_label, page_layout, page_source
+from .page import PageBlock, ReviewFlag, is_label, markdown_layout, page_layout, page_source
 
 DPI = 240
 T = TypeVar("T")
+COVERED_SHARE = 0.5
 OVERLAP_SHARE = 0.1
 TABLE_SHARE = 0.5
 READING_MARGIN = 0.15
@@ -74,9 +75,14 @@ def _points(figure: KnowledgeItem, page_width: float) -> Rect:
     if figure.metadata.get("bbox_unit") == "pt":
         return (x0, y0, x1, y1)
     dimensions = figure.metadata.get("page_dimensions") or {}
-    if not (isinstance(dimensions, dict) and isinstance(dimensions.get("width"), int | float) and dimensions["width"] > 0):
-        raise RuntimeError(f"{where} has no page_dimensions.width. This step needs an OCR engine that returns the page size.")
-    scale = page_width / dimensions["width"]
+    scales = [
+        points / dimensions[key]
+        for key, points in (("width", page_width), ("dpi", 72))
+        if isinstance(dimensions, dict) and isinstance(dimensions.get(key), int | float) and dimensions[key] > 0
+    ]
+    if not scales:
+        raise RuntimeError(f"{where} has no page_dimensions.width or dpi. This step needs an OCR engine that returns the page size.")
+    scale = scales[0]
     return (x0 * scale, y0 * scale, x1 * scale, y1 * scale)
 
 
@@ -113,9 +119,12 @@ def _reading_error(text: str, glyphs: int) -> float:
     return abs(letters / glyphs - 1)
 
 
-def _crop(pdf_page: Page, box: Rect) -> ByteContent:
+def _crop(pdf_page: Page, box: Rect, as_png: bool) -> ByteContent:
+    png = pdf_page.render_png(box, DPI)
+    if as_png:
+        return ByteContent.from_bytes(png, "image/png")
     out = io.BytesIO()
-    Image.open(io.BytesIO(pdf_page.render_png(box, DPI))).convert("RGB").save(out, "PDF", resolution=DPI, quality=95)
+    Image.open(io.BytesIO(png)).convert("RGB").save(out, "PDF", resolution=DPI, quality=95)
     return ByteContent.from_bytes(out.getvalue(), "application/pdf")
 
 
@@ -231,7 +240,11 @@ def _pictures(pdf_page: Page, layout: list[LayoutBlock], glyphs: list[Rect], lab
     }
 
 
-def _compare(data: bytes, layout: list[LayoutBlock]) -> tuple[list[tuple[Rect, bytes]], dict[int, tuple[Rect, bytes]], list[_Gap], bool, bool, Rect]:
+def _is_covered(box: Rect, others: list[Rect]) -> bool:
+    return any(area(intersect(box, other)) > COVERED_SHARE * area(box) for other in others)
+
+
+def _compare(data: bytes, layout: list[LayoutBlock], unplaced: list[KnowledgeItem], as_png: bool) -> tuple[list[tuple[Rect, bytes]], dict[int, tuple[Rect, bytes]], list[_Gap], bool, bool, Rect]:
     with Pdf.open(data) as pdf:
         pdf_page = pdf.page(0)
         glyphs = pdf_page.glyph_boxes()
@@ -244,17 +257,29 @@ def _compare(data: bytes, layout: list[LayoutBlock]) -> tuple[list[tuple[Rect, b
         for group in sorted(merge_boxes(missed, GLYPH_GAP), key=lambda b: (b[1], b[0])):
             box = intersect(_grown(group, CROP_PADDING), pdf_page.rect)
             count = len(_held(group, missed))
-            gaps.append(_Gap(box=box, glyphs=count, crop=_crop(pdf_page, box) if count >= MIN_GLYPHS_TO_READ else None))
+            gaps.append(_Gap(box=box, glyphs=count, crop=_crop(pdf_page, box, as_png) if count >= MIN_GLYPHS_TO_READ else None))
         for index, block in enumerate(layout):
             count = len(_held(block.bbox, glyphs)) if block.type == "table" else 0
             if count and _reading_error(block.text, count) > READING_MARGIN:
                 boxes = [intersect(_grown(block.bbox, margin), pdf_page.rect) for margin in TABLE_MARGINS]
-                gaps += [_Gap(box=box, glyphs=count, crop=_crop(pdf_page, box), table=index) for box in boxes]
+                gaps += [_Gap(box=box, glyphs=count, crop=_crop(pdf_page, box, as_png), table=index) for box in boxes]
         prints_picture = any(min(box[2] - box[0], box[3] - box[1]) >= MIN_DRAWING_SIDE for box in [*pdf_page.image_boxes(), *pdf_page.drawing_clusters()])
         texts = [_held(block.bbox, glyphs) for block in layout if block.type != "table" and block.text.strip()]
         cut = {index: block.bbox for index, block in enumerate(layout) if block.image_id and _cut_words(block.bbox, texts)}
-        added = [(box, png) for box in sorted(pictures, key=lambda b: (b[1], b[0])) if _is_visible(png := _render(pdf_page, box, texts))]
+        known = [_points(figure, pdf_page.rect[2]) for figure in unplaced if figure.metadata.get("bbox")]
+        added = [(box, png) for box in sorted(pictures, key=lambda b: (b[1], b[0])) if not _is_covered(box, known) and _is_visible(png := _render(pdf_page, box, texts))]
         return added, {index: (box, _render(pdf_page, box, texts)) for index, box in (cut | grown).items()}, gaps, bool(glyphs), prints_picture, pdf_page.rect
+
+
+def _missed_images(data: bytes, figures: list[KnowledgeItem]) -> list[tuple[Rect, bytes]]:
+    with Pdf.open(data) as pdf:
+        pdf_page = pdf.page(0)
+        known = [_points(figure, pdf_page.rect[2]) for figure in figures]
+        return [
+            (box, pdf_page.render_png(box, DPI))
+            for box in sorted(image_regions(pdf_page, clip=False), key=lambda b: (b[1], b[0]))
+            if not _is_covered(box, known) and not any(_is_covered(other, [box]) for other in known)
+        ]
 
 
 def _where(box: Rect, page: Rect) -> str:
@@ -320,38 +345,69 @@ def _page_blocks(where: str, blocks: object) -> list[dict[str, Any]]:
         raise ValueError(f"{where} holds a block that is not a page block: {e}") from e
 
 
+async def _read_crops(ctx: IngestionContext[ResolvedResource], engine: str, crops: list[ByteContent], **options: Any) -> AsyncIterator[tuple[ByteContent, ByteContent]]:
+    async def contents() -> AsyncIterator[ByteContent]:
+        for crop in crops:
+            yield crop
+
+    ocr = ctx.ocr_factory(engine, OcrBuilderParams(ctx=ctx, format=OcrOutputFormat.MARKDOWN, keep_failed=engine not in TEXT_ONLY_ENGINES, **options))
+    async for pair in ocr(contents()):
+        yield pair
+
+
+def _add_recovered(page: KnowledgeItem, pictures: list[tuple[Rect, bytes]]) -> list[KnowledgeItem]:
+    figures = [figure_item(page, page.metadata["page"], box, png) for box, png in pictures]
+    for figure in figures:
+        figure.metadata["recovered"] = True
+    page.metadata["recovered_figures"] = [*page.metadata.get("recovered_figures", []), *(str(figure.id) for figure in figures)]
+    return figures
+
+
 class RecoverFiguresAgent(BaseModel, Step):
     model_config = ConfigDict(extra="forbid")
 
-    engine: str = Field(default=settings.default_ocr_engine, description="OCR engine that reads the missed text. It must support layout")
+    engine: str = Field(default=settings.default_ocr_engine, description="OCR engine that reads the missed text")
+    concurrency: PositiveInt = Field(default=4, description="Maximum number of crops OCR'd concurrently")
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
         compared = []
+        unplaced = []
         ctx.progress(0, len(pages), "recovering figures")
         for done, page in enumerate(pages, 1):
-            layout = page_layout(page)
-            if "ocr_error" not in page.metadata:
-                compared.append((page, layout, *await _read_pdf(ctx, page, "recover_figures", _compare, layout)))
+            if "layout" not in page.metadata:
+                logger.warning("Page %s (%s) has no layout, so recover_figures does not look for missed text. Run ocr with layout: true for that.", page.metadata["page"], page.id)
+                unplaced.append((page, await page.text(ctx), await _read_pdf(ctx, page, "recover_figures", _missed_images, _figures_of(ctx, page))))
+            elif "ocr_error" not in page.metadata:
+                layout = page_layout(page)
+                placed = {block.image_id for block in layout}
+                others = [figure for figure in _figures_of(ctx, page) if str(figure.id) not in placed]
+                compared.append((page, layout, *await _read_pdf(ctx, page, "recover_figures", _compare, layout, others, self.engine in TEXT_ONLY_ENGINES)))
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
         crops = []
         for page, _, _, _, gaps, *_ in compared:
             for gap in gaps:
                 if gap.crop is not None:
-                    gap.crop.metadata["page"] = page.metadata["page"]
+                    gap.crop.metadata.update(page=page.metadata["page"], box=gap.box)
                     crops.append(gap.crop)
         readings = await self._read(ctx, crops)
 
         added = []
         whole = []
+        replaced = set()
+        for page, text, pictures in unplaced:
+            figures = _add_recovered(page, pictures)
+            if figures:
+                page.content = ByteContent.from_text("\n\n".join([text, *(image_marker(figure.id) for figure in figures)]), "text/markdown", page.content.encoding)
+            added += figures
         for page, layout, pictures, grown, gaps, has_text, prints_picture, rect in compared:
             page.metadata["prints_picture"] = prints_picture
-            figures = [figure_item(page, page.metadata["page"], box, png) for box, png in pictures]
+            figures = _add_recovered(page, pictures)
             for figure in figures:
-                figure.metadata["recovered"] = True
                 layout.append(LayoutBlock(type="image", bbox=figure.metadata["bbox"], image_id=str(figure.id)))
             for index, (box, png) in grown.items():
                 figure = figure_item(page, page.metadata["page"], box, png)
+                replaced.add(layout[index].image_id)
                 layout[index] = layout[index].model_copy(update={"bbox": box, "image_id": str(figure.id)})
                 whole.append(figure)
             missing = []
@@ -366,7 +422,7 @@ class RecoverFiguresAgent(BaseModel, Step):
                     x, y = gap.box[:2]
                     layout += [block.model_copy(update={"bbox": (block.bbox[0] + x, block.bbox[1] + y, block.bbox[2] + x, block.bbox[3] + y), "flags": [flag]}) for block in blocks]
                 else:
-                    missing.append(_where(gap.box, rect))
+                    missing.append(_where(gap.box, rect) + (" (the OCR call for it failed)" if gap.crop is not None and "ocr_error" in gap.crop.metadata else ""))
             for index, (count, texts) in tables.items():
                 self._reread(layout[index], count, texts)
             flags = [] if has_text else [_flag("text_not_checked", "the PDF holds no text to compare the page with, so missing text cannot be found", "recover_figures")]
@@ -375,24 +431,24 @@ class RecoverFiguresAgent(BaseModel, Step):
             if flags:
                 page.metadata["page_flags"] = [*page.metadata.get("page_flags", []), *flags]
             page.metadata["layout"] = [block.model_dump() for block in layout]
-            page.metadata["recovered_figures"] = [*page.metadata.get("recovered_figures", []), *(str(figure.id) for figure in figures)]
             added += figures
-        placed = {block["image_id"] for page in pages for block in page.metadata["layout"]}
-        ctx.items = [*(item for item in ctx.items if item.metadata.get("kind") != "image" or str(item.id) in placed), *whole, *added]
+        replaced -= {block["image_id"] for page, *_ in compared for block in page.metadata["layout"]}
+        ctx.items = [*(item for item in ctx.items if str(item.id) not in replaced), *whole, *added]
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"recovered": len(added)})
 
     async def _read(self, ctx: IngestionContext[ResolvedResource], crops: list[ByteContent]) -> dict[int, list[LayoutBlock]]:
         if not crops:
             return {}
-        ocr = ctx.ocr_factory(self.engine, OcrBuilderParams(ctx=ctx, format=OcrOutputFormat.MARKDOWN, concurrency=4, render_dpi=DPI, layout=True, keep_failed=True))
-
-        async def contents():
-            for crop in crops:
-                yield crop
-
+        options = {} if self.engine in TEXT_ONLY_ENGINES else {"render_dpi": DPI, "layout": True}
         readings = {}
-        async for source, changed in ocr(contents()):
-            blocks = [LayoutBlock.model_validate(block) for block in changed.metadata.get("layout", [])]
+        async for source, changed in _read_crops(ctx, self.engine, crops, concurrency=self.concurrency, **options):
+            if changed is source:
+                continue
+            if "layout" in changed.metadata:
+                blocks = [LayoutBlock.model_validate(block) for block in changed.metadata["layout"]]
+            else:
+                x0, y0, x1, y1 = source.metadata["box"]
+                blocks = [block.model_copy(update={"bbox": (0, 0, x1 - x0, y1 - y0)}) for block in markdown_layout(await changed.decode(ctx))]
             readings[id(source)] = [block for block in blocks if block.type != "image" and block.text.strip()]
         return readings
 
@@ -479,7 +535,7 @@ class PlaceByLayoutAgent(BaseModel, Step):
             matching = [
                 grid
                 for grid in free
-                if len(grid[1]) - 1 == rows and len(grid[2]) - 1 >= columns and _touches(grid[0], table["bbox"])
+                if len(grid[1]) - 1 == rows and len(grid[2]) - 1 >= columns and (not table["bbox"] or _touches(grid[0], table["bbox"]))
             ]
             if len(matching) != 1:
                 unmatched += 1
@@ -512,7 +568,8 @@ class CleanFiguresAgent(BaseModel, Step):
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
         dropped = {}
-        layouts = {page.id: page_layout(page) for page in pages}
+        layouts = {page.id: page_layout(page) for page in pages if "layout" in page.metadata}
+        page_texts = {page.id: "\n".join(block.text for block in layouts[page.id]) if page.id in layouts else await page.text(ctx) for page in pages}
         remaining = [
             (page, item)
             for page in pages
@@ -523,18 +580,12 @@ class CleanFiguresAgent(BaseModel, Step):
         by_content = {id(item.content): (page, item) for page, item in remaining}
         if len(by_content) != len(remaining):
             raise RuntimeError("Two figures share the same content object, so their OCR results cannot be told apart.")
-        ocr = ctx.ocr_factory(self.engine, OcrBuilderParams(ctx=ctx, format=OcrOutputFormat.MARKDOWN, concurrency=self.concurrency, keep_failed=True))
-
-        async def contents():
-            for _, item in remaining:
-                yield item.content
-
-        page_words = {page.id: set(_words(HTML_TAG.sub(" ", "\n".join(block.text for block in layouts[page.id])))) for page in pages}
+        page_words = {page_id: set(_words(HTML_TAG.sub(" ", text))) for page_id, text in page_texts.items()}
         converted = {}
         failed = set()
         read = set()
         ctx.progress(0, len(remaining), "reading figures")
-        async for source, changed in ocr(contents()):
+        async for source, changed in _read_crops(ctx, self.engine, [item.content for _, item in remaining], concurrency=self.concurrency):
             page, item = by_content[id(source)]
             read.add(item.id)
             ctx.progress(len(read), len(remaining), f"figure {len(read)}/{len(remaining)}")
@@ -554,21 +605,31 @@ class CleanFiguresAgent(BaseModel, Step):
 
         gone = {str(figure_id) for figure_id in dropped}
         for page in pages:
-            placed = {block.image_id for block in layouts[page.id]}
+            placed = {block.image_id for block in layouts[page.id]} if page.id in layouts else set(IMAGE_MARKER.findall(page_texts[page.id]))
             if lost := [figure_id for figure_id, (owner, _) in dropped.items() if owner is page and str(figure_id) in converted and str(figure_id) not in placed]:
-                raise RuntimeError(f"Page {page.metadata['page']} ({page.id}): figures {lost} are not in the layout, so their text has no place.")
+                raise RuntimeError(f"Page {page.metadata['page']} ({page.id}): figures {lost} are not in the layout or the text, so their text has no place.")
+        written = _flag("written_from_figure", "text written from a figure, check its place", "clean_figures")
+        unreadable = _flag("figure_ocr_failed", "the text in this figure could not be read, check whether it is only text", "clean_figures")
         for page in pages:
             layout = []
-            for block in layouts[page.id]:
+            for block in layouts.get(page.id, []):
                 if text := converted.get(block.image_id):
                     is_title = all(line.startswith("#") for line in text.splitlines() if line)
-                    flag = _flag("written_from_figure", "text written from a figure, check its place", "clean_figures")
-                    layout.append(LayoutBlock(type="title" if is_title else "text", bbox=block.bbox, text=text if is_title else HEADING_MARK.sub("", text), flags=[flag]))
+                    layout.append(LayoutBlock(type="title" if is_title else "text", bbox=block.bbox, text=text if is_title else HEADING_MARK.sub("", text), flags=[written]))
                 elif block.image_id not in gone:
                     if block.image_id in failed:
-                        block.flags = [*block.flags, _flag("figure_ocr_failed", "the text in this figure could not be read, check whether it is only text", "clean_figures")]
+                        block.flags = [*block.flags, unreadable]
                     layout.append(block)
-            page.metadata["layout"] = [block.model_dump() for block in layout]
+            if page.id in layouts:
+                page.metadata["layout"] = [block.model_dump() for block in layout]
+            else:
+                text = page_texts[page.id]
+                markers = set(IMAGE_MARKER.findall(text))
+                for figure_id in markers & gone:
+                    text = replace_marker(text, figure_id, converted.get(figure_id, ""))
+                    page.content = ByteContent.from_text(text, "text/markdown", page.content.encoding)
+                if flags := [written] * bool(markers & converted.keys()) + [unreadable] * bool(markers & failed):
+                    page.metadata["page_flags"] = [*page.metadata.get("page_flags", []), *flags]
             page.metadata["dropped_figures"] = [{"id": str(figure_id), "reason": reason} for figure_id, (owner, reason) in dropped.items() if owner is page]
             if "recovered_figures" in page.metadata:
                 page.metadata["recovered_figures"] = [figure_id for figure_id in page.metadata["recovered_figures"] if figure_id not in gone]
@@ -618,6 +679,7 @@ class CodeLabel(BaseModel):
 class DecodeCodesAgent(BaseModel, Step):
     """Replace a figure that holds only QR codes with their links as text, and use other codes as figure alt text. Needs the `codes` extra."""
 
+    model_config = ConfigDict(extra="forbid")
     replaces_items: ClassVar[bool] = True
     code_templates: list[CodeLabel] = Field(default_factory=list, description="Alt text templates for decoded codes that are not QR codes. A code that matches none reads `<format>: <text>`")
     kind_key: str = Field(default="figure_kind", description="Metadata key of the figure classification, an object with a `kind` string")

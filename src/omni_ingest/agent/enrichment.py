@@ -252,7 +252,7 @@ class ExtractAgent(BaseModel, Step, AgentMixin):
                         status = getattr(exc, "status_code", None)
                         if self.on_error is None or status in (401, 403):
                             raise
-                        message = f"the model call failed with status {status}" if status else "the model output was not usable" if isinstance(exc, UnexpectedModelBehavior) else "the model could not be reached"
+                        message = f"the model call failed with status {status}" if status else "the model output was not usable" if isinstance(exc, UnexpectedModelBehavior) else "the model call timed out" if isinstance(exc, TimeoutError) else f"the model could not be reached: {exc}"
                         return self._degrade(ingestion_ctx, index, item_doc, page, exc, message, errors)
             return item_doc, res.output.model_dump(mode="json")["output"]
 
