@@ -544,7 +544,7 @@ On a page without a `layout`, such as one read by `azure_di`, `sarvam` or `llm`:
 
 - `recover_figures` only adds the pictures of the PDF that no figure item covers and that are not a background behind one, with their markers at the end of the page markdown. It does not look for missed text or drawings, and it needs figure items with a `bbox`.
 - `clean_figures` writes the text of a figure at its marker in the page markdown, and adds `written_from_figure` and `figure_ocr_failed` to `page_flags`.
-- `parse_page` cuts the page markdown in the order of its lines, reads Markdown tables, and leaves `bbox` empty and `label_of` unset.
+- `parse_page` cuts the page markdown in the order of its lines, reads Markdown tables, keeps each fenced code block as one paragraph, and leaves `bbox` empty and `label_of` unset.
 
 `build_page` fails if:
 

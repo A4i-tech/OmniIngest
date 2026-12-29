@@ -922,6 +922,23 @@ async def test_clean_figures_writes_only_the_new_lines_of_a_banner_when_its_titl
     assert "Unit\n7" in content
 
 
+@pytest.mark.parametrize("has_layout", [True, False])
+async def test_clean_figures_keeps_a_fenced_block_with_a_blank_line(has_layout):
+    code = "```py\n# set x\n\n    on the page\n```"
+    page = _page_without_layout("", b"")
+    figure = _figure_on(page, figure_kind={"kind": "text_only"})
+    page.content = ByteContent.from_text(f'on the page\n\n<image id="{figure.id}"/>\n\n# Next', "text/markdown")
+    if has_layout:
+        page.metadata["layout"] = _layout_of(await page.text(create_ctx([page])))
+    ctx = create_ctx([page, figure])
+    _fake_ocr(ctx, code)
+
+    await CleanFiguresAgent(engine="fake", drop_kinds=["text_only"]).run(ctx)
+    await ParsePageAgent().run(ctx)
+
+    assert await page.text(ctx) == f"on the page\n\n{code}\n\n# Next"
+
+
 async def test_clean_figures_ignores_an_image_reference_in_the_crop_text():
     page, ctx, kept = await _clean_figures("Plants make food.", [("sketch", [0, 0, 100, 700], "ocr", "text_only")], {"sketch": "![img-0.jpeg](img-0.jpeg)"})
 
@@ -1650,11 +1667,11 @@ async def test_decode_codes_writes_nothing_when_a_later_qr_figure_has_no_page_bl
     assert first_figure in ctx.items
 
 
-def _fake_ocr(ctx):
+def _fake_ocr(ctx, reply="# Title"):
     def factory(engine, params):
         async def ocr(contents):
             async for content in contents:
-                yield content, ByteContent.from_bytes(b"# Title", content_type="text/markdown")
+                yield content, ByteContent.from_text(reply, "text/markdown")
 
         return ocr
 
@@ -2555,6 +2572,74 @@ async def test_parse_page_reads_the_markdown_of_a_page_without_a_layout():
     page.metadata["decisions"] = [{"id": block["id"], "action": "keep"} for block in blocks]
     await BuildPageAgent().run(ctx)
     assert len(page.metadata["remediation"]["blocks"]) == 8
+
+
+@pytest.mark.parametrize(
+    "fence",
+    [
+        "```python\n# set x\n\n    - y\n| a | b |\n```",
+        "~~~\n```\n# set x\n~~~",
+        "````\n```\n# set x\n```\n````",
+        "   ```sh\n   # set x\n     y\n   ```",
+        "- ```sh\n  # set x\n  ```",
+    ],
+)
+async def test_parse_page_keeps_a_fenced_block_of_a_page_without_a_layout(fence):
+    page = _page_without_layout(f"Before\n{fence}\n# After", b"")
+    ctx = create_ctx([page])
+
+    await ParsePageAgent().run(ctx)
+
+    assert [(block["type"], block["text"]) for block in page.metadata["blocks"]] == [("paragraph", "Before"), ("paragraph", fence), ("heading", "After")]
+    assert await page.text(ctx) == f"Before\n\n{fence}\n\n# After"
+
+
+async def test_parse_page_keeps_a_figure_after_a_fence_that_is_not_closed():
+    page = _page_without_layout('```\n# set x\n\n<image id="i1"/>', b"")
+    ctx = create_ctx([page])
+
+    await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [{"id": block["id"], "action": "keep"} for block in page.metadata["blocks"]]
+    await BuildPageAgent().run(ctx)
+
+    assert [(block["type"], block["text"], block["image_id"]) for block in page.metadata["remediation"]["blocks"]] == [("paragraph", "```\n# set x", ""), ("figure", "", "i1")]
+
+
+@pytest.mark.parametrize(
+    ("row", "cells"),
+    [
+        (r"| x \| y | z |", ["x | y", "z"]),
+        (r"| `x\|y` | z |", ["`x|y`", "z"]),
+        (r"| x \\| y | z |", [r"x \| y", "z"]),
+        (r"| x | y \|", ["x", "y |"]),
+        (r"| | z |", ["", "z"]),
+        (r"|| z |", ["", "z"]),
+    ],
+)
+async def test_a_pipe_in_a_cell_does_not_split_it(row, cells):
+    page = _page_without_layout(f"| A | B |\n| --- | --- |\n{row}", b"")
+    ctx = create_ctx([page])
+
+    for _ in range(2):
+        await ParsePageAgent().run(ctx)
+        assert page.metadata["blocks"][0]["rows"] == [cells]
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep"}]
+    await BuildPageAgent().run(ctx)
+
+    assert page.metadata["remediation"]["blocks"][0]["rows"] == [cells]
+
+
+async def test_a_pipe_in_an_html_cell_is_escaped_in_the_page_text():
+    page = _page_without_layout("", b"")
+    page.metadata["layout"] = [LayoutBlock(type="table", bbox=(0, 0, 100, 20), text=r"<tr><td>a|b</td><td>$\|c\|$</td></tr>").model_dump()]
+    ctx = create_ctx([page])
+
+    await ParsePageAgent().run(ctx)
+    page.metadata["decisions"] = [{"id": "b1", "action": "keep"}]
+    await BuildPageAgent().run(ctx)
+
+    assert (await page.text(ctx)).endswith(r"| a\|b | $\\|c\\|$ |")
+    assert page.metadata["remediation"]["blocks"][0]["rows"] == [["a|b", r"$\|c\|$"]]
 
 
 async def test_recover_figures_adds_markers_to_a_page_without_a_layout():

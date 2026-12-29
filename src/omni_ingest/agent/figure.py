@@ -10,6 +10,7 @@ import re
 import string
 import uuid
 from collections.abc import AsyncIterator, Callable
+from itertools import groupby
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 from urllib.parse import quote, urlsplit
 
@@ -29,7 +30,7 @@ from ..pdf import PDFIUM, Page, Pdf, Rect, area, image_regions, intersect, is_le
 from ..port.ocr import IMAGE_MARKER, TEXT_ONLY_ENGINES, clean_text, image_marker, replace_marker
 from .document import figure_item
 from .layout import belongs_under
-from .page import PageBlock, ReviewFlag, is_label, markdown_layout, page_layout, page_source
+from .page import PageBlock, ReviewFlag, is_label, line_kinds, markdown_layout, page_layout, page_source
 
 DPI = 240
 T = TypeVar("T")
@@ -594,7 +595,8 @@ class CleanFiguresAgent(BaseModel, Step):
                 continue
             crop_text = clean_text(IMAGE_REFERENCE.sub("", (await changed.read(ctx)).decode()))
             crop = _words(crop_text)
-            new_parts = [part.strip() for part in re.split(r"\n\s*\n", crop_text) if _repeats_less(part, page_words[page.id], self.min_share)]
+            parts = ["\n".join(line for _, line in group) for has_text, group in groupby(line_kinds(crop_text), lambda pair: pair[0] != "") if has_text]
+            new_parts = [part.strip() for part in parts if _repeats_less(part, page_words[page.id], self.min_share)]
             if crop and not new_parts:
                 dropped[item.id] = (page, "only repeats the page text")
             elif crop and _kind(item, self.kind_key) in self.drop_kinds:
@@ -615,7 +617,8 @@ class CleanFiguresAgent(BaseModel, Step):
             for block in layouts.get(page.id, []):
                 if text := converted.get(block.image_id):
                     is_title = all(line.startswith("#") for line in text.splitlines() if line)
-                    layout.append(LayoutBlock(type="title" if is_title else "text", bbox=block.bbox, text=text if is_title else HEADING_MARK.sub("", text), flags=[written]))
+                    kind = "title" if is_title else "code" if "code" in dict(line_kinds(text)) else "text"
+                    layout.append(LayoutBlock(type=kind, bbox=block.bbox, text=HEADING_MARK.sub("", text) if kind == "text" else text, flags=[written]))
                 elif block.image_id not in gone:
                     if block.image_id in failed:
                         block.flags = [*block.flags, unreadable]

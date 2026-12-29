@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Iterator
 from html import escape
 from html.parser import HTMLParser
 from itertools import groupby
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -23,6 +25,10 @@ from .layout import caption_pairs, reading_order
 
 HEADING = re.compile(r"(#{1,6})\s+(.+)")
 SEPARATOR_CELL = re.compile(r":?-+:?")
+OUTER_PIPE = re.compile(r"^\||(?<!\\)\|$")
+CELL_PIPE = re.compile(r"(?<!\\)\|")
+ESCAPED_PIPE = re.compile(r"\\+\|")
+FENCE = re.compile(r"\s*(?:(?:[-*+]|\d+[.)])\s+)*(`{3,}(?=[^`]*$)|~{3,})")
 BULLET = "*•◦▪●■◆"
 ROMAN = re.compile(r"[ivxIVX]{2,4}")
 MATH = re.compile(r"\$[^$]*\$")
@@ -195,8 +201,20 @@ def _line_kind(line: str) -> str:
     return "table" if line.startswith("|") else "text" if line else ""
 
 
+def line_kinds(text: str) -> Iterator[tuple[str, str]]:
+    fence = ""
+    for line in text.splitlines():
+        kind = _line_kind(line)
+        opening = FENCE.match(line)
+        yield "code" if kind != "image" and (fence or opening) else kind, line
+        if not fence:
+            fence = opening[1] if opening else ""
+        elif re.fullmatch(rf"\s*{fence}{fence[0]}*\s*", line):
+            fence = ""
+
+
 def _html_table(lines: list[str]) -> str:
-    rows = [[escape(cell.strip()) for cell in line.strip().strip("|").split("|")] for line in lines]
+    rows = [[escape(cell.strip().replace("\\|", "|")) for cell in CELL_PIPE.split(OUTER_PIPE.sub("", line.strip()))] for line in lines]
     if all(SEPARATOR_CELL.fullmatch(cell) for row in rows[1:2] for cell in row):
         del rows[1:2]
     head, *body = ["".join(f"<td>{cell}</td>" for cell in row) for row in rows]
@@ -205,8 +223,8 @@ def _html_table(lines: list[str]) -> str:
 
 def markdown_layout(text: str) -> list[LayoutBlock]:
     parts: list[tuple[str, str, str]] = []
-    for kind, group in groupby(text.splitlines(), _line_kind):
-        lines = list(group)
+    for kind, group in groupby(line_kinds(text), itemgetter(0)):
+        lines = [line for _, line in group]
         if kind == "image":
             parts += [(kind, "", image_id) for image_id in IMAGE_MARKER.findall("\n".join(lines))]
         elif kind == "title":
@@ -358,7 +376,7 @@ class ParsePageAgent(ListStyle, Step):
                 if items:
                     add(source, "list", markers=markers, items=items, depths=depths)
             else:
-                add(source, "paragraph", text=source.text.strip())
+                add(source, "paragraph", text=source.text.strip("\n" if source.type == "code" else None))
         by_id = {block.id: block for block in blocks}
         for caption, figure in caption_pairs(layout).items():
             by_id[first_ids[caption]].label_of = first_ids[figure]
@@ -406,7 +424,8 @@ class ParsePageAgent(ListStyle, Step):
             return "\n".join(f"{'    ' * depth}{marker} {item}" for depth, marker, item in zip(block.depths, block.markers, block.items, strict=True))
         if block.type == "table":
             header = block.header or [""] * max(map(len, block.rows), default=0)
-            return "\n".join(f"| {' | '.join(row)} |" for row in [header, ["---"] * len(header), *block.rows])
+            rows = [[cell.replace("|", "\\|") for cell in row] for row in [header, ["---"] * len(header), *block.rows]]
+            return "\n".join(f"| {' | '.join(row)} |" for row in rows)
         return block.text
 
 
@@ -427,7 +446,7 @@ class BuildPageAgent(ListStyle, Step):
             except ValidationError as e:
                 raise ValueError(f"Page {page}: invalid list_labels: {e}") from e
             list_labels = {entry.id: entry.label or "" for entry in entries}
-            source = " ".join(text.split())
+            source = ESCAPED_PIPE.sub("|", " ".join(text.split()))
             blocks = item.metadata[self.blocks_key]
             try:
                 decisions = [BlockDecision.model_validate(decision) for decision in item.metadata["decisions"]]
@@ -486,7 +505,7 @@ class BuildPageAgent(ListStyle, Step):
                     else:
                         removed.append({"kind": decision.reason, "value": "\n".join(strings)})
                     continue
-                for string in strings:
+                for string in (ESCAPED_PIPE.sub("|", string) for string in strings):
                     found = source.find(string, position)
                     if found < 0 and string in source:
                         raise RuntimeError(f"Page {page}: block {block['id']} is out of source order: {string!r}")
