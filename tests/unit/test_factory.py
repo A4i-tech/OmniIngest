@@ -457,3 +457,8 @@ def test_pipeline_load_accepts_an_aggregate_after_every_flag_writing_step(tmp_pa
     path = _pipeline_file(tmp_path, [("place_by_layout", {}), ("build_page", {}), ("decode_codes", {}), ("aggregate_review_feedback", {})])
 
     create_pipeline_from_config(path)
+
+
+@pytest.mark.parametrize("step", ["recover_figures", "clean_figures"])
+def test_pipeline_load_accepts_a_figure_step_without_an_aggregate(tmp_path, step):
+    create_pipeline_from_config(_pipeline_file(tmp_path, [(step, {})]))

@@ -13,8 +13,8 @@ from uuid import UUID, uuid4
 import jq
 import magic
 from fastmcp.mcp_config import MCPServerTypes
-from pydantic import AfterValidator, AnyUrl, BaseModel, ConfigDict, Field, StrictBytes
-from pydantic_ai import Agent, AgentCapability
+from pydantic import AfterValidator, AnyUrl, BaseModel, ConfigDict, Field, PositiveInt, StrictBytes
+from pydantic_ai import Agent, AgentCapability, ModelSettings
 from pydantic_ai.models import KnownModelName
 from pydantic_ai.output import OutputSpec
 from sqlalchemy import JSON, Column, LargeBinary
@@ -225,6 +225,7 @@ class AgentMixin:
     model: KnownModelName | str | None = Field(default=None, description="Model to use for this step")
     toolsets: list[str] = Field(default_factory=list, description="Toolsets to enable for the agent")
     retries: int | None = Field(default=None, description="Per-category retry budgets for tools and output validation")
+    timeout: PositiveInt | None = Field(default=None, description="Seconds to wait for one answer of the model")
 
     @overload
     def _agent(self, ctx: IngestionContext[Any], deps_type: type[object] = object, output_type: OutputSpec[str] = str, capabilities: Sequence[AgentCapability[object]] | None = None) -> Agent[object, str]: ...
@@ -241,7 +242,7 @@ class AgentMixin:
             raise ValueError(f"Toolsets not configured in context: {missing}")
         model = self.model or settings.default_chat_completion_model
         toolsets = [tool_vendors[k] for k in self.toolsets]
-        return Agent(model=model, toolsets=toolsets, retries=self.retries, deps_type=deps_type, output_type=output_type, capabilities=capabilities)
+        return Agent(model=model, toolsets=toolsets, retries=self.retries, model_settings=None if self.timeout is None else ModelSettings(timeout=self.timeout), deps_type=deps_type, output_type=output_type, capabilities=capabilities)
 
 
 ValidationMode: TypeAlias = Literal["condition", "before", "plain", "after"]

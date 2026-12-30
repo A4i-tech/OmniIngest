@@ -603,3 +603,24 @@ def test_ruled_grid_of_cells_is_a_table():
     with Pdf.open(_form_pdf(pypdf.PdfWriter(), content, DictionaryObject())) as pdf:
         (box,) = pdf.page(0).table_boxes()
     assert box == pytest.approx((20, 0, 200, 180), abs=TOL)
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+def test_glyph_boxes_are_the_visible_letters_marks_and_digits_inside_the_crop_box(rotation):
+    writer = pypdf.PdfWriter()
+    page = writer.add_blank_page(300, 400)
+    page.cropbox = pypdf.generic.RectangleObject((50, 50, 250, 350))
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"), NameObject("/BaseFont"): NameObject("/Helvetica")})
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 12 Tf 100 300 Td (A1 _?-) Tj ET BT /F1 12 Tf 10 300 Td (B) Tj ET BT 3 Tr /F1 12 Tf 100 200 Td (hidden) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    page.rotate(rotation)
+    out = io.BytesIO()
+    writer.write(out)
+
+    with Pdf.open(out.getvalue()) as pdf:
+        letter, digit = pdf.page(0).glyph_boxes()
+
+    assert letter[:2] == pytest.approx((50, 41) if rotation == 0 else (250, 50), abs=2)
+    assert digit[0] > letter[0] if rotation == 0 else digit[1] > letter[1]
