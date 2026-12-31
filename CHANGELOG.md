@@ -4,6 +4,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-31
+
+The same code as 2.1.0rc2. The changes since 2.0.2 are in the 2.1.0rc2, 2.1.0rc1 and 2.0.3rc1 sections below. Read "Migration" in 2.1.0rc1 before you upgrade.
+
 ## [2.1.0rc2] - 2026-12-31
 
 ### Added
