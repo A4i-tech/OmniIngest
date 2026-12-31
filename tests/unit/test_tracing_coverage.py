@@ -1,8 +1,9 @@
 import ast
 import asyncio
+import json
 from pathlib import Path
 from typing import get_args
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -101,6 +102,77 @@ def test_every_tts_engine_emits_a_span(engine, spans, fake_sdks):
     model = speech.TTS_BUILDERS[engine](TTSBuilderParams(ctx=None))
     asyncio.run(_ignore_failure(model(ByteContent.from_bytes(b"hello", "text/plain"), SpeechFormat.MP3)))
     _assert_provider_span(spans, PROVIDERS[engine])
+
+
+def _translation(model, data):
+    return lambda wav: translator.create_translator(model).translate("en", "ta", data)
+
+
+def _transcription(engine):
+    return lambda wav: speech.STT_BUILDERS[engine]()(wav, "en")
+
+
+def _synthesis(engine):
+    return lambda wav: speech.TTS_BUILDERS[engine](TTSBuilderParams(ctx=None))(ByteContent.from_bytes(b"hello", "text/plain"), SpeechFormat.MP3)
+
+
+# name: (call, text sent, text returned)
+TEXT_CALLS = {
+    **{f"translate-{m}": (_translation(m, "hello"), "hello", "said") for m in get_args(KnownTranslationModelName)},
+    "translate-openai-bulk": (_translation("openai", {"a": "hello"}), json.dumps({"0": "hello"}), json.dumps({"0": "said"})),
+    **{f"stt-{e}": (_transcription(e), None, "said") for e in speech.STT_BUILDERS},
+    **{f"tts-{e}": (_synthesis(e), "hello", None) for e in speech.TTS_BUILDERS},
+}
+
+
+@pytest.fixture
+def replies(fake_sdks):
+    sdk, recognizer = speech.speechsdk, speech.speechsdk.SpeechRecognizer.return_value
+
+    def recognize():
+        event = MagicMock()
+        event.result.reason, event.result.text, event.result.json = sdk.ResultReason.RecognizedSpeech, "said", "{}"
+        recognizer.recognized.connect.call_args.args[0](event)
+        recognizer.session_stopped.connect.call_args.args[0](event)
+
+    recognizer.start_continuous_recognition.side_effect = recognize
+    synthesize = sdk.SpeechSynthesizer.return_value.speak_text_async
+    synthesize.return_value.get.return_value = MagicMock(reason=sdk.ResultReason.SynthesizingAudioCompleted, audio_data=b"mp3")
+
+    azure, openai, sarvam = translator.TextTranslationClient.return_value, translator.AsyncOpenAI.return_value, translator.AsyncSarvamAI.return_value
+    openai.base_url.host = speech.AsyncOpenAI.return_value.base_url.host = "llm.example.com"
+    azure.translate = AsyncMock(return_value=[MagicMock(translations=[MagicMock(text="said")])])
+    openai.chat.completions.create = AsyncMock(return_value=MagicMock(choices=[MagicMock(message=MagicMock(content="said"))]))
+    openai.responses.parse = AsyncMock(return_value=MagicMock(output_parsed=MagicMock(model_dump=lambda: {"0": "said"})))
+    sarvam.text.translate = AsyncMock(return_value=MagicMock(translated_text="said"))
+    whisper = speech.AsyncOpenAI.return_value.audio.transcriptions.create = AsyncMock(return_value=MagicMock(text="said"))
+    saaras = speech.AsyncSarvamAI.return_value.speech_to_text.transcribe = AsyncMock(return_value=MagicMock(transcript="said"))
+    return {
+        "translate-azure": azure.translate, "translate-openai": openai.chat.completions.create,
+        "translate-openai-bulk": openai.responses.parse, "translate-sarvam": sarvam.text.translate,
+        "stt-azure": recognizer.start_continuous_recognition, "stt-openai": whisper, "stt-sarvam": saaras,
+        "tts-azure": synthesize,
+    }
+
+
+@pytest.mark.parametrize("trace_content", [False, True])
+@pytest.mark.parametrize("name", sorted(TEXT_CALLS))
+def test_every_translation_and_speech_call_reports_its_model_and_text(name, trace_content, spans, replies, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "trace_content", trace_content)
+    call, sent, returned = TEXT_CALLS[name]
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(b"RIFF")
+    asyncio.run(call(str(wav)))
+
+    (span,) = spans()
+    assert span.attributes.get("gen_ai.request.model") == replies[name].call_args.kwargs.get("model")
+    assert span.attributes.get("server.address") == ("llm.example.com" if "openai" in name else None)
+    for key, text in (("gen_ai.input.messages", sent), ("gen_ai.output.messages", returned)):
+        recorded = span.attributes.get(key)
+        assert (recorded and json.loads(recorded)[0]["parts"][0]["content"]) == (text if trace_content else None)
+    if name.startswith(("stt", "tts")):
+        side = "input" if name.startswith("stt") else "output"
+        assert span.attributes[f"omni_ingest.{side}.size"] == ("4" if side == "input" else "3")
 
 
 def test_tts_voice_is_not_recorded_as_the_model(spans, fake_sdks):

@@ -143,7 +143,7 @@ def sarvam_ocr_builder(params: OcrBuilderParams) -> Ocr:
 
                 with zipfile.ZipFile(io.BytesIO(await resources[0].content.read(params.ctx))) as output:
                     text = output.read(f"upload/upload.{output_format}")
-                record_output(span, params.ctx.metadata, text.decode("utf-8", errors="replace"))
+                record_output(span, text.decode("utf-8", errors="replace"), params.ctx.metadata)
             return item, ByteContent.from_bytes(text, params.format.mime_type)
 
     client = SarvamAI()
@@ -210,7 +210,7 @@ def azure_di_ocr_builder(params: OcrBuilderParams) -> Ocr:
                     output=[AnalyzeOutputOption.FIGURES],
                 )
                 result = await poller.result()
-                record_output(span, params.ctx.metadata, result.content)
+                record_output(span, result.content, params.ctx.metadata)
             found, failed = await _figures(client, result, poller.details.get("operation_id"))
         changed = ByteContent.from_bytes(result.content.encode("utf-8"), params.format.mime_type)
         if found:
@@ -363,7 +363,7 @@ def _mistral_builder(params: OcrBuilderParams, *, models, utils, make_client, pr
                 texts.append(text)
                 figures.extend(page_figures)
                 layout.extend(page_layout)
-            record_output(span, params.ctx.metadata, "\n\n".join(texts))
+            record_output(span, "\n\n".join(texts), params.ctx.metadata)
         changed = ByteContent.from_bytes("\n\n".join(texts).encode("utf-8"), params.format.mime_type)
         if figures:
             changed.metadata["figures"] = figures

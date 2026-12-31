@@ -383,7 +383,7 @@ OmniIngest tags each model call with these values:
 - `step_type`, the agent name, and `step_name`, the `name` of the step in the pipeline YAML. `step_name` is the agent name if the step has no `name`.
 - The `page` of the `extract` or `ocr` item.
 
-Mistral, Sarvam and Azure Document Intelligence OCR calls do not go through pydantic-ai. OmniIngest emits an OpenTelemetry span for each of them on the global tracer provider. The span holds the provider, model, page and duration. It holds no prompt or document content by default. It describes the input by media type, size and SHA-256 hash, so that the host app can find its own copy of the file. To record the text that OCR returned, set `ctx.metadata["trace_ocr_output"] = True`. A failed span records the error type, not the error message.
+Mistral, Sarvam and Azure Document Intelligence OCR calls do not go through pydantic-ai. OmniIngest emits an OpenTelemetry span for each of them on the global tracer provider. The span holds the provider, model, page and duration. It holds no prompt or document content by default. It describes the input by media type, size and SHA-256 hash, so that the host app can find its own copy of the file. To record the text that OCR returned, set `ctx.metadata["trace_ocr_output"] = True` for one run, or `TRACE_CONTENT=true` for all runs. A failed span records the error type, not the error message.
 
 OmniIngest also sets `session.id`, `omni_ingest.step_type`, `omni_ingest.step_name` and `omni_ingest.page` on its own spans, where known, so that hosts without Langfuse can filter by them. Spans that pydantic-ai emits do not get these attributes; they sit under the step span.
 
@@ -400,7 +400,7 @@ Agent.instrument_all(InstrumentationSettings(tracer_provider=provider, include_c
 
 The tags do nothing when Langfuse is not installed. They also do nothing when the host app did not set up Langfuse.
 
-Translation, speech-to-text and text-to-speech calls through a provider SDK also get a span, with the provider and the model. These spans hold no page content or error text.
+Translation, speech-to-text and text-to-speech calls through a provider SDK also get a span, with the provider and the model. Speech spans hold the media type and size of the audio. OpenAI translation and speech-to-text spans hold `server.address`, the host of the endpoint. By default, these spans hold no text. Set `TRACE_CONTENT=true` to record the translation input and output, the text-to-speech input and the speech-to-text transcript. The setting does not control pydantic-ai. For a full trace, also set `include_content=True` in `InstrumentationSettings`. A span never holds error text.
 
 The tests in `tests/unit/test_tracing_coverage.py` fail when a registered engine makes no span or names the wrong provider. They fail when a call on `client`, `recognizer` or `synthesizer` in an adapter is outside a span. They do not see a call through another name or an alias. They also fail when another module imports a known provider SDK or HTTP client. Add a new SDK to their list.
 

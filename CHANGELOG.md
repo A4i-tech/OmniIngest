@@ -7,6 +7,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ### Added
 
 - A span for each translation, speech-to-text and text-to-speech call made through a provider SDK.
+- A `TRACE_CONTENT` setting, off by default. It records translation, speech and OCR text on their spans.
+- Speech spans record the audio type and size. OpenAI translation and speech-to-text spans record `server.address`.
 
 ### Fixed
 
