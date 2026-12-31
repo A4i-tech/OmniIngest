@@ -4,6 +4,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [2.1.0rc2] - 2026-12-31
+
 ### Added
 
 - A span for each translation, speech-to-text and text-to-speech call made through a provider SDK.

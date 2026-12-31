@@ -3847,7 +3847,7 @@ wheels = [
 
 [[package]]
 name = "omni-ingest"
-version = "2.1.0rc1"
+version = "2.1.0rc2"
 source = { editable = "." }
 dependencies = [
     { name = "adlfs" },
