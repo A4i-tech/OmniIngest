@@ -144,7 +144,7 @@ def azure_tts_builder(params: TTSBuilderParams) -> TTSModel:
     async def model(content: ByteContent, format: SpeechFormat) -> ByteContent:
         speech_config.set_speech_synthesis_output_format(_SDK_OUTPUT_FORMAT[format])
         text = (await content.read(params.ctx)).decode(content.encoding)
-        with model_span("synthesize", "azure.ai.speech", params.voice):
+        with model_span("synthesize", "azure.ai.speech"):
             synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=None)
             result = await asyncio.to_thread(synthesizer.speak_text_async(text).get)
             if result.reason != speechsdk.ResultReason.SynthesizingAudioCompleted:

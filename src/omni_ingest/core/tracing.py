@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -64,7 +65,7 @@ def _span(name: str, attributes: dict[str, str]) -> Iterator[Span]:
     with _tracer.start_as_current_span(name, attributes=(_TAGS.get() or {}) | attributes, record_exception=False, set_status_on_exception=False) as span:
         try:
             yield span
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:  # a timeout reaches the span as a cancel
             span.set_status(StatusCode.ERROR, type(e).__name__)
             raise
 

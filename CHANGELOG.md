@@ -8,6 +8,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 - A span for each translation, speech-to-text and text-to-speech call made through a provider SDK.
 
+### Fixed
+
+- The span of a step or provider call that a timeout or cancel stops now has an error status.
+
 ## [2.1.0rc1] - 2026-12-29
 
 `parse_page`, `recover_figures` and `clean_figures` work on the positioned blocks that `ocr` stores with `layout: true`, and on the page markdown when a page has none. See "Migration" below before you upgrade.

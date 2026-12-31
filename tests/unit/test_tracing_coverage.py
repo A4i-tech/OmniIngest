@@ -52,8 +52,12 @@ def fake_sdks(monkeypatch):
     speech.speechsdk.SpeechRecognizer.return_value.start_continuous_recognition.side_effect = RuntimeError("stop")
 
 
-def _assert_provider_span(spans):
-    assert [s for s in spans() if "gen_ai.provider.name" in s.attributes], "provider call left no span"
+PROVIDERS = {"azure": "azure.ai.speech", "openai": "openai", "sarvam": "sarvam"}
+
+
+def _assert_provider_span(spans, provider):
+    found = {s.attributes["gen_ai.provider.name"] for s in spans() if "gen_ai.provider.name" in s.attributes}
+    assert found == {provider}, "provider call left no span, or the span names the wrong provider"
 
 
 async def _ignore_failure(awaitable):
@@ -74,14 +78,14 @@ def test_every_ocr_engine_emits_a_span(engine, spans, fake_sdks):
         await _ignore_failure(anext(run_ocr(items())))
 
     asyncio.run(run())
-    _assert_provider_span(spans)
+    _assert_provider_span(spans, engine)
 
 
 @pytest.mark.parametrize("data", ["hello", {"a": "hello"}])
 @pytest.mark.parametrize("model", get_args(KnownTranslationModelName))
 def test_every_translator_emits_a_span(model, data, spans, fake_sdks):
     asyncio.run(_ignore_failure(translator.create_translator(model).translate("en", "ta", data)))
-    _assert_provider_span(spans)
+    _assert_provider_span(spans, "azure.ai.translator" if model == "azure" else model)
 
 
 @pytest.mark.parametrize("engine", sorted(speech.STT_BUILDERS))
@@ -89,14 +93,41 @@ def test_every_stt_engine_emits_a_span(engine, spans, fake_sdks, tmp_path):
     wav = tmp_path / "a.wav"
     wav.write_bytes(b"RIFF")
     asyncio.run(_ignore_failure(speech.STT_BUILDERS[engine]()(str(wav), "en")))
-    _assert_provider_span(spans)
+    _assert_provider_span(spans, PROVIDERS[engine])
 
 
 @pytest.mark.parametrize("engine", sorted(speech.TTS_BUILDERS))
 def test_every_tts_engine_emits_a_span(engine, spans, fake_sdks):
     model = speech.TTS_BUILDERS[engine](TTSBuilderParams(ctx=None))
     asyncio.run(_ignore_failure(model(ByteContent.from_bytes(b"hello", "text/plain"), SpeechFormat.MP3)))
-    _assert_provider_span(spans)
+    _assert_provider_span(spans, PROVIDERS[engine])
+
+
+def test_tts_voice_is_not_recorded_as_the_model(spans, fake_sdks):
+    model = speech.TTS_BUILDERS["azure"](TTSBuilderParams(ctx=None, voice="ta-IN-PallaviNeural"))
+    asyncio.run(_ignore_failure(model(ByteContent.from_bytes(b"hello", "text/plain"), SpeechFormat.MP3)))
+    assert [(s.name, s.attributes.get("gen_ai.request.model")) for s in spans()] == [("synthesize azure.ai.speech", None)]
+
+
+def test_bulk_translation_with_no_reply_marks_its_span(spans, fake_sdks):
+    async def parse(**_):
+        return MagicMock(output_parsed=None)
+
+    translator.AsyncOpenAI.return_value.responses.parse = parse
+    with pytest.raises(ValueError, match="no content"):
+        asyncio.run(translator.create_translator("openai").translate("en", "ta", {"a": "hello"}))
+    assert [s.status.description for s in spans()] == ["ValueError"]
+
+
+def test_timeout_marks_the_span(spans):
+    async def run():
+        async with asyncio.timeout(0.01):
+            with tracing.model_span("translate", "x"):
+                await asyncio.sleep(1)
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+    assert [s.status.description for s in spans()] == ["CancelledError"]
 
 
 def test_provider_sdks_are_imported_only_by_traced_adapters():

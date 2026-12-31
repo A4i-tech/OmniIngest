@@ -169,8 +169,8 @@ class OpenAITranslator:
                 input=json.dumps(strings),
                 text_format=schema,
             )
-        if response.output_parsed is None:
-            raise ValueError(f"Translation request returned no content (status={response.status!r})")
+            if response.output_parsed is None:
+                raise ValueError(f"Translation request returned no content (status={response.status!r})")
         return response.output_parsed.model_dump()
 
 

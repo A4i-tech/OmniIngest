@@ -402,7 +402,7 @@ The tags do nothing when Langfuse is not installed. They also do nothing when th
 
 Translation, speech-to-text and text-to-speech calls through a provider SDK also get a span, with the provider and the model. These spans hold no page content or error text.
 
-The tests in `tests/unit/test_tracing_coverage.py` fail when a registered engine or an adapter SDK call has no span. They also fail when another module imports a known provider SDK or HTTP client. Add a new SDK to their list.
+The tests in `tests/unit/test_tracing_coverage.py` fail when a registered engine makes no span or names the wrong provider. They fail when a call on `client`, `recognizer` or `synthesizer` in an adapter is outside a span. They do not see a call through another name or an alias. They also fail when another module imports a known provider SDK or HTTP client. Add a new SDK to their list.
 
 ## PDF handling
 
