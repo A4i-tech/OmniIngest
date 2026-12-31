@@ -1,13 +1,16 @@
+import asyncio
 import hashlib
 import json
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, Literal
 
 from opentelemetry import trace
 from opentelemetry.trace import Span, StatusCode, TracerProvider
+
+from .config import settings
 
 logger = logging.getLogger(__name__)
 _tracer = trace.get_tracer("omni_ingest")
@@ -64,17 +67,17 @@ def _span(name: str, attributes: dict[str, str]) -> Iterator[Span]:
     with _tracer.start_as_current_span(name, attributes=(_TAGS.get() or {}) | attributes, record_exception=False, set_status_on_exception=False) as span:
         try:
             yield span
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:  # a timeout reaches the span as a cancel
             span.set_status(StatusCode.ERROR, type(e).__name__)
             raise
 
 
 @contextmanager
-def model_span(operation: str, provider: str, model: str | None = None, page: Any = None, data: bytes | None = None, media_type: str | None = None) -> Iterator[Span]:
+def model_span(operation: str, provider: str, model: str | None = None, page: Any = None, data: bytes | None = None, media_type: str | None = None, server_address: str | None = None) -> Iterator[Span]:
     """Span for a model call made through a provider SDK, which pydantic-ai does not instrument.
 
     The input is described by type, size and hash, so that the host app can find its own copy. Nothing from
-    the document is recorded unless the caller adds it with `record_output`. It does nothing when the host app set up no tracer provider.
+    the document is recorded by default. It does nothing when the host app set up no tracer provider.
     """
     # Langfuse exports third-party spans only when they have gen_ai attributes.
     attributes = {"gen_ai.operation.name": operation, "gen_ai.provider.name": provider}
@@ -84,6 +87,8 @@ def model_span(operation: str, provider: str, model: str | None = None, page: An
         attributes |= {"omni_ingest.input.size": str(len(data)), "omni_ingest.input.sha256": hashlib.sha256(data).hexdigest()}
     if media_type:
         attributes["omni_ingest.input.media_type"] = media_type
+    if server_address:
+        attributes["server.address"] = server_address
     with trace_scope(page=page) if page is not None else nullcontext():
         with _span(f"{operation} {model or provider}", attributes) as span:
             yield span
@@ -97,8 +102,20 @@ def group_span(name: str) -> Iterator[Span]:
         yield span
 
 
-def record_output(span: Span, metadata: dict[str, Any], text: str) -> None:
-    """Add the text a model returned to its span, when the host app asked with `trace_ocr_output`."""
-    if metadata.get("trace_ocr_output"):
-        message = {"role": "assistant", "parts": [{"type": "text", "content": text}]}
-        span.set_attribute("gen_ai.output.messages", json.dumps([message], ensure_ascii=False))
+def _set_message(span: Span, direction: Literal["input", "output"], text: str) -> None:
+    message = {"role": "user" if direction == "input" else "assistant", "parts": [{"type": "text", "content": text}]}
+    span.set_attribute(f"gen_ai.{direction}.messages", json.dumps([message], ensure_ascii=False))
+
+
+def record_input(span: Span, text: str) -> None:
+    if settings.trace_content:
+        _set_message(span, "input", text)
+
+
+def record_output(span: Span, text: str, metadata: dict[str, Any] | None = None) -> None:
+    if settings.trace_content or (metadata and metadata.get("trace_ocr_output")):
+        _set_message(span, "output", text)
+
+
+def record_audio(span: Span, direction: Literal["input", "output"], media_type: str, size: int) -> None:
+    span.set_attributes({f"omni_ingest.{direction}.media_type": media_type, f"omni_ingest.{direction}.size": str(size)})

@@ -2,6 +2,18 @@
 
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- A span for each translation, speech-to-text and text-to-speech call made through a provider SDK.
+- A `TRACE_CONTENT` setting, off by default. It records translation, speech and OCR text on their spans.
+- Speech spans record the audio type and size. OpenAI translation and speech-to-text spans record `server.address`.
+
+### Fixed
+
+- The span of a step or provider call that a timeout or cancel stops now has an error status.
+
 ## [2.1.0rc1] - 2026-12-29
 
 `parse_page`, `recover_figures` and `clean_figures` work on the positioned blocks that `ocr` stores with `layout: true`, and on the page markdown when a page has none. See "Migration" below before you upgrade.

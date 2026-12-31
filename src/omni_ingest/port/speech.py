@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from typing import Any, Literal
 
 import azure.cognitiveservices.speech as speechsdk
@@ -16,17 +17,21 @@ from ..core.speech import (
     SpeechFormat,
     Stt,
     SttFactory,
+    TTSBuilder,
     TTSBuilderParams,
     TTSFactory,
     TTSModel,
     simple_stt_factory,
     simple_tts_factory,
 )
+from ..core.tracing import model_span, record_audio, record_input, record_output
 
 _SDK_OUTPUT_FORMAT = {
     SpeechFormat.MP3: speechsdk.SpeechSynthesisOutputFormat.Audio16Khz32KBitRateMonoMp3,
     SpeechFormat.WAV: speechsdk.SpeechSynthesisOutputFormat.Riff16Khz16BitMonoPcm,
 }
+
+WHISPER_MODEL = "whisper-1"
 
 
 def azure_stt_builder() -> Stt:
@@ -71,19 +76,23 @@ def azure_stt_builder() -> Stt:
         if lang:
             speech_config.speech_recognition_language = lang
         audio_config = speechsdk.audio.AudioConfig(filename=wav_path)
-        recognizer = speechsdk.SpeechRecognizer(speech_config=speech_config, audio_config=audio_config)
+        with model_span("transcribe", "azure.ai.speech") as span:
+            record_audio(span, "input", SpeechFormat.WAV.mime_type, os.path.getsize(wav_path))
+            recognizer = speechsdk.SpeechRecognizer(speech_config=speech_config, audio_config=audio_config)
 
-        recognizer.recognized.connect(handle_final)
-        recognizer.session_stopped.connect(stop_cb)
-        recognizer.canceled.connect(cancel_cb)
+            recognizer.recognized.connect(handle_final)
+            recognizer.session_stopped.connect(stop_cb)
+            recognizer.canceled.connect(cancel_cb)
 
-        recognizer.start_continuous_recognition()
-        try:
-            await done
-        finally:
-            recognizer.stop_continuous_recognition()
+            recognizer.start_continuous_recognition()
+            try:
+                await done
+            finally:
+                recognizer.stop_continuous_recognition()
 
-        full_text = " ".join(transcript)
+            full_text = " ".join(transcript)
+            record_output(span, full_text)
+
         return full_text, {"text_len": len(full_text), "word_count": len(words), "word_timestamps": words}
 
     return transcribe
@@ -95,7 +104,10 @@ def openai_stt_builder() -> Stt:
 
     async def transcribe(wav_path: str, lang: str | None = None) -> tuple[str, dict[str, Any]]:
         with open(wav_path, "rb") as f:
-            result = await client.audio.transcriptions.create(file=f, model="whisper-1", language=lang or omit)
+            with model_span("transcribe", "openai", WHISPER_MODEL, server_address=client.base_url.host) as span:
+                record_audio(span, "input", SpeechFormat.WAV.mime_type, os.path.getsize(wav_path))
+                result = await client.audio.transcriptions.create(file=f, model=WHISPER_MODEL, language=lang or omit)
+                record_output(span, result.text)
         text = result.text
         return text, {"text_len": len(text), "word_count": len(text.split())}
 
@@ -108,19 +120,25 @@ def sarvam_stt_builder() -> Stt:
     async def transcribe(wav_path: str, lang: str | None = None) -> tuple[str, dict[str, Any]]:
         with open(wav_path, "rb") as f:
             kwargs = {"language_code": lang} if lang else {}
-            result = await client.speech_to_text.transcribe(file=f, **kwargs)
+            with model_span("transcribe", "sarvam") as span:
+                record_audio(span, "input", SpeechFormat.WAV.mime_type, os.path.getsize(wav_path))
+                result = await client.speech_to_text.transcribe(file=f, **kwargs)
+                record_output(span, result.transcript)
         text = result.transcript
         return text, {"text_len": len(text), "word_count": len(text.split())}
 
     return transcribe
 
 
+STT_BUILDERS = {
+    "azure": azure_stt_builder,
+    "openai": openai_stt_builder,
+    "sarvam": sarvam_stt_builder,
+}
+
+
 def default_stt_factory() -> SttFactory:
-    return simple_stt_factory({
-        "azure": azure_stt_builder,
-        "openai": openai_stt_builder,
-        "sarvam": sarvam_stt_builder,
-    })
+    return simple_stt_factory(STT_BUILDERS)
 
 
 def azure_tts_builder(params: TTSBuilderParams) -> TTSModel:
@@ -136,16 +154,23 @@ def azure_tts_builder(params: TTSBuilderParams) -> TTSModel:
     async def model(content: ByteContent, format: SpeechFormat) -> ByteContent:
         speech_config.set_speech_synthesis_output_format(_SDK_OUTPUT_FORMAT[format])
         text = (await content.read(params.ctx)).decode(content.encoding)
-        synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=None)
-        result = await asyncio.to_thread(synthesizer.speak_text_async(text).get)
-        if result.reason != speechsdk.ResultReason.SynthesizingAudioCompleted:
-            cancellation = result.cancellation_details
-            details = cancellation.error_details if cancellation and cancellation.error_details else str(result.reason)
-            raise RuntimeError(f"Speech synthesis failed: {details}")
-        return ByteContent.from_bytes(bytes(result.audio_data), content_type=format.mime_type)
+        with model_span("synthesize", "azure.ai.speech") as span:
+            record_input(span, text)
+            synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=None)
+            result = await asyncio.to_thread(synthesizer.speak_text_async(text).get)
+            if result.reason != speechsdk.ResultReason.SynthesizingAudioCompleted:
+                cancellation = result.cancellation_details
+                details = cancellation.error_details if cancellation and cancellation.error_details else str(result.reason)
+                raise RuntimeError(f"Speech synthesis failed: {details}")
+            audio = bytes(result.audio_data)
+            record_audio(span, "output", format.mime_type, len(audio))
+        return ByteContent.from_bytes(audio, content_type=format.mime_type)
 
     return model
 
 
+TTS_BUILDERS: dict[str, TTSBuilder] = {"azure": azure_tts_builder}
+
+
 def default_tts_factory() -> TTSFactory:
-    return simple_tts_factory({"azure": azure_tts_builder})
+    return simple_tts_factory(TTS_BUILDERS)

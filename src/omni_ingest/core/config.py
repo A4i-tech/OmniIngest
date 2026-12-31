@@ -199,6 +199,9 @@ class Settings(BaseSettings):
     stt_base_url: AnyHttpUrl | None = None
     """Base URL override for an OpenAI-compatible speech-to-text endpoint"""
 
+    trace_content: bool = False
+    """Record translation, speech and OCR text on their spans. pydantic-ai has its own `include_content`."""
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", env_nested_delimiter="__", extra="ignore")
 
 

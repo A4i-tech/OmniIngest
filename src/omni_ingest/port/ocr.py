@@ -35,7 +35,7 @@ from omni_ingest.parser import read_resources
 
 from ..core.config import settings
 from ..core.model import AgentMixin, ByteContent
-from ..core.ocr import HEADER_FOOTER, Figure, LayoutBlock, Ocr, OcrBuilderParams, OcrFactory, OcrOutputFormat, simple
+from ..core.ocr import HEADER_FOOTER, Figure, LayoutBlock, Ocr, OcrBuilder, OcrBuilderParams, OcrFactory, OcrOutputFormat, simple
 from ..core.tracing import model_span, record_output, trace_scope
 from ..pdf import PDFIUM, Pdf, Rect
 
@@ -143,7 +143,7 @@ def sarvam_ocr_builder(params: OcrBuilderParams) -> Ocr:
 
                 with zipfile.ZipFile(io.BytesIO(await resources[0].content.read(params.ctx))) as output:
                     text = output.read(f"upload/upload.{output_format}")
-                record_output(span, params.ctx.metadata, text.decode("utf-8", errors="replace"))
+                record_output(span, text.decode("utf-8", errors="replace"), params.ctx.metadata)
             return item, ByteContent.from_bytes(text, params.format.mime_type)
 
     client = SarvamAI()
@@ -210,7 +210,7 @@ def azure_di_ocr_builder(params: OcrBuilderParams) -> Ocr:
                     output=[AnalyzeOutputOption.FIGURES],
                 )
                 result = await poller.result()
-                record_output(span, params.ctx.metadata, result.content)
+                record_output(span, result.content, params.ctx.metadata)
             found, failed = await _figures(client, result, poller.details.get("operation_id"))
         changed = ByteContent.from_bytes(result.content.encode("utf-8"), params.format.mime_type)
         if found:
@@ -363,7 +363,7 @@ def _mistral_builder(params: OcrBuilderParams, *, models, utils, make_client, pr
                 texts.append(text)
                 figures.extend(page_figures)
                 layout.extend(page_layout)
-            record_output(span, params.ctx.metadata, "\n\n".join(texts))
+            record_output(span, "\n\n".join(texts), params.ctx.metadata)
         changed = ByteContent.from_bytes("\n\n".join(texts).encode("utf-8"), params.format.mime_type)
         if figures:
             changed.metadata["figures"] = figures
@@ -443,11 +443,14 @@ def azure_mistral_ocr_builder(params: OcrBuilderParams) -> Ocr:
                             make_client=lambda retry: MistralAzure(api_key=key, server_url=endpoint, retry_config=retry))
 
 
+OCR_BUILDERS: dict[str, OcrBuilder] = {
+    "azure_di": azure_di_ocr_builder,
+    "azure_mistral": azure_mistral_ocr_builder,
+    "llm": llm_ocr_builder,
+    "mistral": mistral_ocr_builder,
+    "sarvam": sarvam_ocr_builder,
+}
+
+
 def default_factory() -> OcrFactory:
-    return simple({
-        "azure_di": azure_di_ocr_builder,
-        "azure_mistral": azure_mistral_ocr_builder,
-        "llm": llm_ocr_builder,
-        "mistral": mistral_ocr_builder,
-        "sarvam": sarvam_ocr_builder,
-    })
+    return simple(OCR_BUILDERS)
