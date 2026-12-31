@@ -13,8 +13,8 @@ from uuid import UUID, uuid4
 import jq
 import magic
 from fastmcp.mcp_config import MCPServerTypes
-from pydantic import AfterValidator, AnyUrl, BaseModel, ConfigDict, Field, StrictBytes
-from pydantic_ai import Agent, AgentCapability
+from pydantic import AfterValidator, AnyUrl, BaseModel, ConfigDict, Field, PositiveInt, StrictBytes
+from pydantic_ai import Agent, AgentCapability, ModelSettings
 from pydantic_ai.models import KnownModelName
 from pydantic_ai.output import OutputSpec
 from sqlalchemy import JSON, Column, LargeBinary
@@ -61,6 +61,10 @@ class ByteContent(BaseModel):
         return ByteContent(data=content, encoding=content_encoding, metadata={"content_type": content_type})
 
     @staticmethod
+    def from_text(text: str, content_type: str = "text/plain", content_encoding: str = "utf-8") -> ByteContent:
+        return ByteContent.from_bytes(text.encode(content_encoding), content_type=content_type, content_encoding=content_encoding)
+
+    @staticmethod
     def from_uri(uri: str, content_type: str | None = None, content_encoding: str = "utf-8") -> ByteContent:
         return ByteContent(uri=uri, encoding=content_encoding, metadata={"content_type": content_type})
 
@@ -99,10 +103,18 @@ class KnowledgeItem(BaseModel):
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
     content: ByteContent
+    original_content: ByteContent | None = Field(default=None, description="Content before OCR replaced it, kept when ocr runs with keep_source")
     id: UUID = Field(default_factory=uuid4, description="Unique identifier for the knowledge item")
     tenant_id: UUID | None = Field(default=None, description="Identifier for the associated tenant or organization")
     source_uri: str | None = Field(default=None, description="Origin URI of the raw data")
     metadata: dict[str, Any] = Field(default_factory=dict, alias="metadata_", description="Arbitrary key-value pairs for additional contextual information")
+
+    async def text(self, ctx: IngestionContext[ResolvedResource]) -> str:
+        try:
+            return await self.content.decode(ctx)
+        except ValueError as e:
+            owner = f"Page {self.metadata['page']}" if "page" in self.metadata else "Item"
+            raise ValueError(f"{owner} ({self.id}): {e}") from e
 
 
 class Tenant(SQLModel, table=True):
@@ -213,7 +225,7 @@ class AgentMixin:
     model: KnownModelName | str | None = Field(default=None, description="Model to use for this step")
     toolsets: list[str] = Field(default_factory=list, description="Toolsets to enable for the agent")
     retries: int | None = Field(default=None, description="Per-category retry budgets for tools and output validation")
-    name: str | None = Field(default=None, description="Step name shown in traces, for example book_profile")
+    timeout: PositiveInt | None = Field(default=None, description="Seconds to wait for one answer of the model")
 
     @overload
     def _agent(self, ctx: IngestionContext[Any], deps_type: type[object] = object, output_type: OutputSpec[str] = str, capabilities: Sequence[AgentCapability[object]] | None = None) -> Agent[object, str]: ...
@@ -230,7 +242,7 @@ class AgentMixin:
             raise ValueError(f"Toolsets not configured in context: {missing}")
         model = self.model or settings.default_chat_completion_model
         toolsets = [tool_vendors[k] for k in self.toolsets]
-        return Agent(model=model, name=self.name, toolsets=toolsets, retries=self.retries, deps_type=deps_type, output_type=output_type, capabilities=capabilities)
+        return Agent(model=model, toolsets=toolsets, retries=self.retries, model_settings=None if self.timeout is None else ModelSettings(timeout=self.timeout), deps_type=deps_type, output_type=output_type, capabilities=capabilities)
 
 
 ValidationMode: TypeAlias = Literal["condition", "before", "plain", "after"]
@@ -253,6 +265,7 @@ class ValidationCheck(BaseModel):
 
 class StepConfig(BaseModel):
     agent: str = Field(..., description="The registry name of the agent to execute")
+    name: str | None = Field(default=None, description="Value of the step_name trace tag. Defaults to the agent name")
     description: str | None = Field(default=None, description="Human-readable step label")
     stage: str | None = Field(default=None, description="Execution stage shared by concurrently running steps")
     config: dict[str, Any] = Field(default_factory=dict, description="Step-specific configuration parameters")

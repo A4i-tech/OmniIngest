@@ -14,10 +14,17 @@ if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
 from ..core.config import settings
-from ..core.content import image_marker
 from ..core.model import ByteContent, JqExpression, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
 from ..core.ocr import Figure, OcrBuilderParams, OcrOutputFormat
-from ..pdf import PDFIUM, Pdf, area, intersect, rasterize, visible_regions
+from ..pdf import PDFIUM, Pdf, Rect, image_regions, rasterize
+from ..port.ocr import image_marker
+
+
+def figure_item(parent: KnowledgeItem, page_number: int, rect: Rect, png: bytes, id: uuid.UUID | None = None) -> KnowledgeItem:
+    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "bbox_unit": "pt", "source": "pdf"}
+    content = ByteContent.from_bytes(png, content_type="image/png", content_encoding="binary")
+    content.metadata["page"] = page_number  # for the page tag when this figure is read by OCR
+    return KnowledgeItem(id=id or uuid.uuid4(), content=content, tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata)
 
 
 class ImageExtractionAgent(BaseModel, Step):
@@ -75,14 +82,8 @@ class ImageExtractionAgent(BaseModel, Step):
             for page_number in range(1, len(pdf) + 1):
                 page = pdf.page(page_number - 1)
 
-                regions = page.image_boxes()
-                tables = [] if self.include_tables or not self.include_vector else page.table_boxes()
-                if self.include_vector:
-                    regions.extend(rect for rect in page.drawing_clusters() if not any(area(intersect(rect, table)) >= area(rect) * 0.8 for table in tables))
-
                 seen: dict[bytes, uuid.UUID] = {}
-                for rect in visible_regions(page, regions):
-                    rect = intersect((rect[0] - self.padding, rect[1] - self.padding, rect[2] + self.padding, rect[3] + self.padding), page.rect)
+                for rect in image_regions(page, padding=self.padding, include_vector=self.include_vector, include_tables=self.include_tables):
                     content = page.render_png(rect, self.dpi)
                     duplicate = self.deduplicate and content in seen
                     id = seen[content] if duplicate else uuid.uuid4()
@@ -95,8 +96,7 @@ class ImageExtractionAgent(BaseModel, Step):
                     if duplicate:
                         continue
 
-                    metadata = {"kind": "image", "parent_id": str(parent.id), "page": page_number, "bbox": [round(value, 3) for value in rect], "source": "pdf"}
-                    extracted.append(KnowledgeItem(id=id, content=ByteContent.from_bytes(content, content_type="image/png", content_encoding="binary"), tenant_id=parent.tenant_id, source_uri=parent.source_uri, metadata=metadata))
+                    extracted.append(figure_item(parent, page_number, rect, content, id))
 
             if self.mode != "preserve":
                 parent.content = ByteContent.from_bytes(pdf.to_bytes(), content_type="application/pdf", content_encoding=parent.content.encoding)
@@ -163,6 +163,12 @@ class OcrAgent(BaseModel, Step):
     image_min_size: PositiveInt | None = Field(default=None, description="Smallest figure edge in pixels to extract")
     extract_header_footer: bool = Field(default=False, description="Keep page headers and footers out of the text and store them in item metadata")
     deduplicate: bool = Field(default=False, description="Create one image item for figures with identical bytes. Needs extract_images")
+    keep_source: bool = Field(default=False, description="Keep each item's content before OCR on item.original_content, so later steps can show the model the page")
+    render_dpi: PositiveInt | None = Field(default=None, description="Send a picture of each one-page PDF at this DPI instead of the PDF, at most 2400 pixels on the longest side (Mistral engines only)")
+    layout: bool = Field(default=False, description=(
+        "Store the positioned blocks of each one-page PDF in item metadata `layout` and build the text from them, headers and footers included unless extract_header_footer is set (Mistral engines only)"
+    ))
+    keep_failed: bool = Field(default=False, description="Give an item whose OCR call fails empty text, `ocr_error` and an `ocr_failed` page flag instead of stopping the step (Mistral engines only)")
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         item_docs = [{"id": str(item.id), "metadata": item.metadata, "source_uri": item.source_uri} for item in ctx.items]
@@ -182,6 +188,7 @@ class OcrAgent(BaseModel, Step):
             ctx=ctx, format=self.format, concurrency=self.concurrency, src_lang=self.src_lang, dst_lang=self.dst_lang,
             extract_images=self.extract_images, image_min_size=self.image_min_size,
             extract_header_footer=self.extract_header_footer, deduplicate=self.deduplicate,
+            render_dpi=self.render_dpi, layout=self.layout, keep_failed=self.keep_failed,
         ))
 
         item_by_content_id = {id(item.content): item for item in items}
@@ -192,14 +199,23 @@ class OcrAgent(BaseModel, Step):
 
         n = 0
         extracted: list[KnowledgeItem] = []
-        figures_failed = 0
+        failed = figures_failed = 0
         async for source, changed in ocr(contents()):
+            original = item_by_content_id[id(source)]
+            if self.keep_source and original.original_content is None:
+                original.original_content = source
+            if "ocr_error" in source.metadata:
+                original.metadata["ocr_error"] = source.metadata["ocr_error"]
+                changed = ByteContent.from_text("", self.format.mime_type)
+                changed.metadata["layout"] = []
+                flag = {"code": "ocr_failed", "reason": "the text of this page could not be read, so its text is missing", "step": "ocr"}
+                original.metadata["page_flags"] = [*original.metadata.get("page_flags", []), flag]
+                failed += 1
             if changed is source:  # 'is' is the right way to test for identical
                 continue
 
-            original = item_by_content_id[id(source)]
             original.content = changed
-            for key in ("ocr_header", "ocr_footer"):
+            for key in ("ocr_header", "ocr_footer", "layout"):
                 if key in changed.metadata:
                     original.metadata[key] = changed.metadata[key]
 
@@ -209,6 +225,8 @@ class OcrAgent(BaseModel, Step):
                 page = original.metadata.get("page")
                 if page is None:
                     page = figure.content.metadata.get("page")
+                else:
+                    figure.content.metadata["page"] = page  # engines number pages within the chunk they read
                 extracted.append(KnowledgeItem(
                     id=figure.id,
                     content=figure.content,
@@ -222,6 +240,7 @@ class OcrAgent(BaseModel, Step):
                         "figure_id": figure.content.metadata.get("id"),
                         "polygon": figure.content.metadata.get("polygon"),
                         "bbox": figure.content.metadata.get("bbox"),
+                        "bbox_unit": figure.content.metadata.get("bbox_unit"),
                         "page_dimensions": figure.content.metadata.get("page_dimensions"),
                         "content_type": figure.content.metadata.get("content_type"),
                         "source": self.engine,
@@ -234,4 +253,4 @@ class OcrAgent(BaseModel, Step):
 
         ctx.items = [*ctx.items, *extracted]
         return StepResult(status=StepStatus.SUCCESS, items=ctx.items,
-                           metadata={"count": len(items), "figures": len(extracted), "figures_failed": figures_failed})
+                           metadata={"count": len(items), "failed": failed, "figures": len(extracted), "figures_failed": figures_failed})

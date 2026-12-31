@@ -3,43 +3,259 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
+from collections.abc import Iterator
+from html import escape
+from html.parser import HTMLParser
+from itertools import groupby
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 if TYPE_CHECKING:
     from ..core.pipeline import IngestionContext
 
-from ..core.content import page_items, page_text
-from ..core.model import KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
+from ..core.content import page_items
+from ..core.model import ByteContent, KnowledgeItem, ResolvedResource, Step, StepResult, StepStatus
+from ..core.ocr import HEADER_FOOTER, LayoutBlock
+from ..port.ocr import IMAGE_MARKER, image_marker
+from .layout import caption_pairs, reading_order
 
 HEADING = re.compile(r"(#{1,6})\s+(.+)")
-MARKER = re.compile(r'<image id="([^"]+)"\s*/>')
-LIST_ITEM = re.compile(r"([-*+•]|\d+[.)])\s+(\S.*)")
 SEPARATOR_CELL = re.compile(r":?-+:?")
+OUTER_PIPE = re.compile(r"^\||(?<!\\)\|$")
+CELL_PIPE = re.compile(r"(?<!\\)\|")
+ESCAPED_PIPE = re.compile(r"\\+\|")
+FENCE = re.compile(r"\s*(?:(?:[-*+]|\d+[.)])\s+)*(`{3,}(?=[^`]*$)|~{3,})")
+BULLET = "*•◦▪●■◆"
+ROMAN = re.compile(r"[ivxIVX]{2,4}")
+MATH = re.compile(r"\$[^$]*\$")
+LITERAL_TAG = re.compile(r"<(?!/?(?:table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th)[\s/>]|/?(?:b|strong|i|em)/?>|br\s*/?>)", re.IGNORECASE)
+
+INLINE_MARKS = {
+    mark: re.compile(rf"<({tags})>(\s*)([^\s<](?:[^<]|<(?!/?(?:\1|t[dhr])\b))*?)(\s*)</\1>", re.IGNORECASE)
+    for mark, tags in (("*", "i|em"), ("**", "b|strong"))
+}
 
 
-def page_copies(ctx: IngestionContext[ResolvedResource], *, required: bool = True) -> dict[str, KnowledgeItem]:
-    copies = {item.metadata["page_item_id"]: item for item in ctx.items if item.metadata.get("kind") == "page_image"}
-    if required:
-        for page in page_items(ctx):
-            if str(page.id) not in copies:
-                raise RuntimeError(f"Page {page.metadata['page']} ({page.id}) has no page copy. Run page_image first.")
-    return copies
+def _is_bullet(marker: str, bullets: str) -> bool:
+    return len(marker) == 1 and (marker in bullets or unicodedata.category(marker) == "Pd")
 
 
-def box_text(block: dict[str, Any]) -> str:
-    if block["type"] == "list":
-        return " ".join(f"{marker} {item}" for marker, item in zip(block["markers"], block["items"], strict=True))
-    return " ".join(str(block["text"]).split())
+def is_label(text: str) -> bool:
+    if len(text) < 2 or unicodedata.category(text[-1])[0] != "P":
+        return False
+    mark = unicodedata.name(text[-1], "")
+    if mark.endswith(("COMMA", "PERCENT SIGN")) and mark != "IDEOGRAPHIC COMMA":
+        return False
+    bracketed = unicodedata.category(text[0]) == "Ps" and unicodedata.category(text[-1]) == "Pe"
+    core = text[1 if bracketed else 0 : -1]
+    if core.isdecimal():
+        return len(core) <= 3
+    if "DANDA" in mark or mark.endswith(("QUESTION MARK", "EXCLAMATION MARK")):
+        return False
+    kinds = [unicodedata.category(char)[0] for char in core]
+    return set(kinds) <= {"L", "M"} and (1 <= kinds.count("L") <= (4 if bracketed else 1) or bool(ROMAN.fullmatch(core)))
 
 
-def colour_reasons(block: dict[str, Any], decision: BlockDecision) -> list[str]:
-    if block["type"] == "figure" or decision.colour_use not in ("pointer", "key"):
-        return []
-    suggestion = f"; suggested wording: {decision.colour_hint}" if decision.colour_hint else ""
-    return [f"colour used as a {decision.colour_use}{suggestion}"]
+def _split_label(text: str) -> tuple[str, str] | None:
+    token, *rests = text.split(maxsplit=1) or [""]
+    label = token.removeprefix("**").removesuffix("**")
+    if not rests or not is_label(label):
+        return None
+    rest = rests[0]
+    if token.startswith("**") and not token.endswith("**"):
+        rest = rest[:-2] if rest.endswith("**") and rest.count("**") == 1 else f"**{rest}"
+    return label, rest
+
+
+def _is_row_of_labels(line: str) -> bool:
+    tokens = line.split()
+    return len(tokens) > 1 and all(map(is_label, tokens))
+
+
+def _split_options(line: str) -> list[str]:
+    if _is_row_of_labels(line):
+        return line.split()
+    parts = re.split(r"\s{2,}", line)
+    if not _split_label(line):
+        return [line]
+    options = parts[:1]
+    for part in parts[1:]:
+        if _split_label(part):
+            options.append(part)
+        else:
+            options[-1] += f" {part}"
+    return options
+
+
+def _indent(bbox: tuple[float, float, float, float], text: str) -> float:
+    directions = Counter(unicodedata.bidirectional(char) for char in MATH.sub("", text))
+    return -bbox[2] if directions["R"] + directions["AL"] > directions["L"] else bbox[0]
+
+
+def _span(value: str | None) -> int:
+    return max(int(value), 1) if value and value.isdecimal() else 1
+
+
+class _TableParser(HTMLParser):
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.cells: list[list[tuple[str, int, int]]] = []
+        self.tags: list[set[str]] = []
+        self.has_head = False
+        self.in_cell = False
+        self.outside = ""
+        for mark, pattern in INLINE_MARKS.items():
+            html = pattern.sub(rf"\2{mark}\3{mark}\4", html)
+        self.feed(LITERAL_TAG.sub("&lt;", html))
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "thead":
+            self.has_head = True
+        elif tag == "tr":
+            self.in_cell = False
+            self.cells.append([])
+            self.tags.append(set())
+        elif tag in ("td", "th"):
+            if not self.cells:
+                self.handle_starttag("tr", [])
+            spans = dict(attrs)
+            self.cells[-1].append(("", _span(spans.get("colspan")), _span(spans.get("rowspan"))))
+            self.tags[-1].add(tag)
+            self.in_cell = True
+        elif tag == "br":
+            self.handle_data(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("td", "th", "tr", "table"):
+            self.in_cell = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_cell:
+            text, colspan, rowspan = self.cells[-1][-1]
+            self.cells[-1][-1] = (text + data, colspan, rowspan)
+        else:
+            self.outside += data
+
+    def table(self) -> tuple[list[str], list[list[str]]]:
+        rows: list[list[str]] = []
+        held: Counter[int] = Counter()
+        for cells in self.cells:
+            row: list[str] = []
+            for text, colspan, rowspan in [*cells, ("", 0, 1)]:
+                while held[len(row)]:
+                    held[len(row)] -= 1
+                    row.append("")
+                for column in range(colspan):
+                    held[len(row)] = rowspan - 1
+                    row.append("" if column else " ".join(text.split()))
+            rows.append(row)
+        return (rows[0], rows[1:]) if rows and (self.has_head or self.tags[0] == {"th"}) else ([], rows)
+
+
+class _Outline:
+    def __init__(self, line_height: float) -> None:
+        self.line_height = line_height
+        self.levels: list[float] = []
+        self.placed: list[tuple[float, float, list[float]]] = []
+
+    def close(self, indent: float) -> None:
+        while self.levels and indent < self.levels[-1] - self.line_height / 2:
+            self.levels.pop()
+
+    def depth(self, indent: float, top: float, bottom: float, starts_block: bool) -> int:
+        if starts_block and self.placed:
+            beside = [min(bottom, y1) - max(top, y0) > min(bottom - top, y1 - y0) / 2 for y0, y1, _ in self.placed]
+            if beside[-1]:
+                return len(self.placed[-1][2]) - 1
+            if top < self.placed[-1][0]:
+                row = next((levels for (*_, levels), overlaps in zip(reversed(self.placed), reversed(beside), strict=True) if overlaps), [])
+                self.levels = [*row[:-1], indent]
+        self.close(indent)
+        if not self.levels or indent > self.levels[-1] + self.line_height / 2:
+            self.levels.append(indent)
+        self.placed.append((top, bottom, list(self.levels)))
+        return len(self.levels) - 1
+
+
+def page_source(page: KnowledgeItem) -> ByteContent:
+    if page.original_content is None:
+        raise ValueError(f"Page {page.metadata['page']} ({page.id}) has no source. Run ocr with keep_source first.")
+    return page.original_content
+
+
+def page_layout(page: KnowledgeItem) -> list[LayoutBlock]:
+    return [LayoutBlock.model_validate(block) for block in page.metadata["layout"]]
+
+
+def _line_kind(line: str) -> str:
+    line = line.strip()
+    if HEADING.fullmatch(line):
+        return "title"
+    if IMAGE_MARKER.fullmatch(line):
+        return "image"
+    return "table" if line.startswith("|") else "text" if line else ""
+
+
+def line_kinds(text: str) -> Iterator[tuple[str, str]]:
+    fence = ""
+    for line in text.splitlines():
+        kind = _line_kind(line)
+        opening = FENCE.match(line)
+        yield "code" if kind != "image" and (fence or opening) else kind, line
+        if not fence:
+            fence = opening[1] if opening else ""
+        elif re.fullmatch(rf"\s*{fence}{fence[0]}*\s*", line):
+            fence = ""
+
+
+def _html_table(lines: list[str]) -> str:
+    rows = [[escape(cell.strip().replace("\\|", "|")) for cell in CELL_PIPE.split(OUTER_PIPE.sub("", line.strip()))] for line in lines]
+    if all(SEPARATOR_CELL.fullmatch(cell) for row in rows[1:2] for cell in row):
+        del rows[1:2]
+    head, *body = ["".join(f"<td>{cell}</td>" for cell in row) for row in rows]
+    return f"<thead><tr>{head}</tr></thead>" + "".join(f"<tr>{row}</tr>" for row in body)
+
+
+def markdown_layout(text: str) -> list[LayoutBlock]:
+    parts: list[tuple[str, str, str]] = []
+    for kind, group in groupby(line_kinds(text), itemgetter(0)):
+        lines = [line for _, line in group]
+        if kind == "image":
+            parts += [(kind, "", image_id) for image_id in IMAGE_MARKER.findall("\n".join(lines))]
+        elif kind == "title":
+            parts += [(kind, line, "") for line in lines]
+        elif kind:
+            parts.append((kind, _html_table(lines) if kind == "table" else "\n".join(lines), ""))
+    return [LayoutBlock(type=kind, bbox=(0, top, 1, top + 1), text=text, image_id=image_id) for top, (kind, text, image_id) in enumerate(parts)]
+
+
+class ReviewFlag(BaseModel):
+    code: str
+    reason: str
+    step: str
+
+
+def _without_label(item: str, label: str) -> str:
+    if not label:
+        return item
+    if item == label or item.startswith(label + " "):
+        return item[len(label) :].lstrip()
+    core = re.sub(r"\W", "", label)
+    return rest if core and (rest := re.sub(rf"^\(?{re.escape(core)}[.)]\s+", "", item)) != item else item
+
+
+def _flag(code: str, reason: str) -> ReviewFlag:
+    return ReviewFlag(code=code, reason=reason, step="build_page")
+
+
+class ListLabel(BaseModel):
+    id: str
+    label: str | None
 
 
 class PageBlock(BaseModel):
@@ -50,9 +266,17 @@ class PageBlock(BaseModel):
     items: list[str] = []
     header: list[str] = []
     rows: list[list[str]] = []
+    looks: list[list[str]] = []
     image_id: str = ""
     markers: list[str] = []
     depths: list[int] = []
+    table_of: str = ""
+    flags: list[ReviewFlag] = []
+    row: int = -1
+    col: int = -1
+    bbox: list[float] = []
+    role: str = ""
+    label_of: str = ""
 
 
 class RemediationBlock(PageBlock):
@@ -74,108 +298,138 @@ class BlockDecision(BaseModel):
     action: Literal["keep", "drop", "flag"]
     reason: str = ""
     label_of: str = ""
-    box_of: str = ""
-    after_of: str = ""
-    colour_use: Literal["none", "observation", "pointer", "key"] = "none"
-    colour_hint: str = ""
 
-    @field_validator("reason", "label_of", "box_of", "after_of", "colour_hint", mode="before")
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_removed_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict) and (used := [key for key in ("box_of", "after_of") if data.get(key)]):
+            raise ValueError(f"{used} were removed from block decisions. place_by_layout places figures from the page layout.")
+        return data
+
+    @field_validator("reason", "label_of", mode="before")
     @classmethod
     def _empty_if_none(cls, value: Any) -> Any:
         return "" if value is None else value
 
-    @field_validator("colour_use", mode="before")
-    @classmethod
-    def _none_colour_use(cls, value: Any) -> Any:
-        return "none" if value is None else value
+
+class ListStyle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bullets: str = Field(default=BULLET, min_length=1, description="Characters that start a bulleted list item, besides `-` and, in a block the OCR read as a list, any dash")
+    blocks_key: str = Field(default="blocks", description="Metadata key of the page blocks")
 
 
-class PageImageAgent(BaseModel, Step):
-    async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
-        pages = page_items(ctx)
-        copied = set(page_copies(ctx, required=False))
-        ctx.progress(0, len(pages), "copying pages")
-        page_images = [
-            KnowledgeItem(
-                content=page.content,
-                tenant_id=page.tenant_id,
-                source_uri=page.source_uri,
-                metadata={"kind": "page_image", "page": page.metadata["page"], "page_item_id": str(page.id)},
-            )
-            for page in pages
-            if str(page.id) not in copied
-        ]
-        ctx.items = [*ctx.items, *page_images]
-        ctx.progress(len(pages), len(pages), "copied pages")
-        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"copied": len(page_images)})
-
-
-class ParsePageAgent(BaseModel, Step):
+class ParsePageAgent(ListStyle, Step):
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
         pages = page_items(ctx)
         parsed = []
         ctx.progress(0, len(pages), "parsing pages")
         for done, item in enumerate(pages, 1):
-            groups = []
-            indents = []
-            fresh = True
-            for raw in (await page_text(ctx, item)).expandtabs(4).splitlines():
-                line = raw.strip()
-                if not line:
-                    fresh = True
-                elif HEADING.fullmatch(line) or MARKER.fullmatch(line):
-                    groups.append([line])
-                    indents.append([0])
-                    fresh = True
-                else:
-                    if fresh:
-                        groups.append([])
-                        indents.append([])
-                    groups[-1].append(line)
-                    indents[-1].append(len(raw) - len(raw.lstrip()))
-                    fresh = False
-            blocks: list[dict[str, Any]] = []
-            for lines, line_indents in zip(groups, indents, strict=True):
-                block = {
-                    "id": f"b{len(blocks) + 1}",
-                    "type": "paragraph",
-                    "level": 0,
-                    "text": "\n".join(lines),
-                    "items": [],
-                    "header": [],
-                    "rows": [],
-                    "image_id": "",
-                    "markers": [],
-                    "depths": [],
-                }
-                if heading := HEADING.fullmatch(lines[0]):
-                    block.update(type="heading", level=len(heading[1]), text=heading[2])
-                elif marker := MARKER.fullmatch(lines[0]):
-                    block.update(type="figure", text="", image_id=marker[1])
-                elif all(line.startswith("|") for line in lines):
-                    cells = [[cell.strip() for cell in line.strip("|").split("|")] for line in lines]
-                    separator = [row for row in cells[1:2] if all(SEPARATOR_CELL.fullmatch(cell) for cell in row)]
-                    block.update(type="table", text="", header=cells[0], rows=cells[1 + len(separator) :])
-                elif all(line_matches := [LIST_ITEM.match(line) for line in lines]):
-                    parts = [part for part in line_matches if part is not None]
-                    levels: list[int] = []
-                    depths: list[int] = []
-                    for indent in line_indents:
-                        while levels and indent < levels[-1]:
-                            levels.pop()
-                        if not levels or indent > levels[-1]:
-                            levels.append(indent)
-                        depths.append(len(levels) - 1)
-                    block.update(type="list", text="", items=[part[2] for part in parts], markers=[part[1] for part in parts], depths=depths)
-                blocks.append(block)
-            parsed.append((item, blocks))
+            has_layout = "layout" in item.metadata
+            layout = page_layout(item) if has_layout else markdown_layout(await item.text(ctx))
+            left_out = HEADER_FOOTER if "ocr_header" in item.metadata else ()
+            blocks = self._cut([block for block in layout if (block.image_id or block.text.strip()) and block.type not in left_out])
+            if not has_layout:
+                blocks = [block.model_copy(update={"bbox": []}) for block in blocks]
+            text = "\n\n".join(map(self._markdown, blocks))
+            parsed.append((item, blocks, ByteContent.from_text(text, "text/markdown", item.content.encoding)))
             ctx.progress(done, len(pages), f"page {done}/{len(pages)}")
-        for item, blocks in parsed:
-            item.metadata["blocks"] = blocks
-        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"pages": len(pages), "blocks": sum(len(blocks) for _, blocks in parsed)})
+        for item, blocks, content in parsed:
+            item.metadata[self.blocks_key] = [block.model_dump() for block in blocks]
+            item.content = content
+        return StepResult(status=StepStatus.SUCCESS, items=ctx.items, metadata={"pages": len(pages), "blocks": sum(len(blocks) for _, blocks, _ in parsed)})
+
+    def _cut(self, layout: list[LayoutBlock]) -> list[PageBlock]:
+        blocks: list[PageBlock] = []
+
+        def add(source: LayoutBlock, kind: Literal["paragraph", "heading", "figure", "table", "list"], **fields: Any) -> None:
+            flags = [ReviewFlag.model_validate(flag) for flag in source.flags] + fields.pop("flags", [])
+            blocks.append(PageBlock(id=f"b{len(blocks) + 1}", type=kind, bbox=list(source.bbox), role=source.type, flags=flags, **fields))
+
+        heights = [(block.bbox[3] - block.bbox[1]) / len(block.text.splitlines()) for block in layout if not block.image_id and block.type != "table"]
+        outline = _Outline(min(heights, default=0))
+        first_ids: dict[int, str] = {}
+        for index in reading_order(layout):
+            source = layout[index]
+            first_ids[index] = f"b{len(blocks) + 1}"
+            if source.image_id:
+                add(source, "figure", image_id=source.image_id)
+            elif source.type == "table":
+                parser = _TableParser(source.text)
+                header, rows = parser.table()
+                outside = " ".join(parser.outside.split())
+                if rows or header or not outside:
+                    add(source, "table", header=header, rows=rows)
+                if outside:
+                    reason = "the OCR put this text in a table but in none of its cells, check its place"
+                    add(source, "paragraph", text=outside, flags=[ReviewFlag(code="table_text_outside_cells", reason=reason, step="parse_page")])
+            elif source.type == "title":
+                outline.levels = []
+                for part in re.split(r"\n(?=#)", source.text.strip()):
+                    title = " ".join(part.split())
+                    heading = HEADING.fullmatch(title)
+                    add(source, "heading", level=len(heading[1]) if heading else 1, text=heading[2] if heading else title)
+            elif source.type in ("text", "list"):
+                stem, markers, items, depths = self._list_items(source, outline)
+                if stem:
+                    add(source, "paragraph", text="\n".join(stem))
+                if items:
+                    add(source, "list", markers=markers, items=items, depths=depths)
+            else:
+                add(source, "paragraph", text=source.text.strip("\n" if source.type == "code" else None))
+        by_id = {block.id: block for block in blocks}
+        for caption, figure in caption_pairs(layout).items():
+            by_id[first_ids[caption]].label_of = first_ids[figure]
+        return blocks
+
+    def _marked(self, line: str, any_dash: bool) -> tuple[str, str] | None:
+        bullet = ""
+        while len(parts := line.split(maxsplit=1)) == 2 and (parts[0] in {*self.bullets, "-"} or any_dash and _is_bullet(parts[0], self.bullets)):
+            if bullet and parts[0] not in self.bullets and not _split_label(parts[1]):
+                break
+            bullet, line = parts
+        return _split_label(line) or ((bullet, line) if bullet else None)
+
+    def _list_items(self, source: LayoutBlock, outline: _Outline) -> tuple[list[str], list[str], list[str], list[int]]:
+        stem: list[str] = []
+        markers: list[str] = []
+        items: list[str] = []
+        depths: list[int] = []
+        lines = source.text.expandtabs(4).splitlines()
+        height = (source.bbox[3] - source.bbox[1]) / len(lines)
+        for index, raw in enumerate(lines):
+            in_row = _is_row_of_labels(raw)
+            for part in _split_options(raw.strip()):
+                if marked := (part, "") if in_row else self._marked(part, source.type == "list"):
+                    indent = _indent(source.bbox, part) + (len(raw) - len(raw.lstrip())) * outline.line_height / 2
+                    top = source.bbox[1] + index * height
+                    depths.append(outline.depth(indent, top, top + height, not items))
+                    markers.append(marked[0])
+                    items.append(marked[1])
+                elif items:
+                    items[-1] = f"{items[-1]} {part}".strip()
+                elif part:
+                    stem.append(part)
+        if stem and not items:
+            outline.close(_indent(source.bbox, source.text))
+        return stem, markers, items, depths
+
+    @staticmethod
+    def _markdown(block: PageBlock) -> str:
+        if block.type == "figure":
+            return image_marker(block.image_id)
+        if block.type == "heading":
+            return f"{'#' * block.level} {block.text}"
+        if block.type == "list":
+            return "\n".join(f"{'    ' * depth}{marker} {item}" for depth, marker, item in zip(block.depths, block.markers, block.items, strict=True))
+        if block.type == "table":
+            header = block.header or [""] * max(map(len, block.rows), default=0)
+            rows = [[cell.replace("|", "\\|") for cell in row] for row in [header, ["---"] * len(header), *block.rows]]
+            return "\n".join(f"| {' | '.join(row)} |" for row in rows)
+        return block.text
 
 
-class BuildPageAgent(BaseModel, Step):
+class BuildPageAgent(ListStyle, Step):
     replaces_items: ClassVar[bool] = True
 
     async def run(self, ctx: IngestionContext[ResolvedResource]) -> StepResult:
@@ -185,10 +439,15 @@ class BuildPageAgent(BaseModel, Step):
         ctx.progress(0, len(pages), "building pages")
         for done, item in enumerate(pages, 1):
             page = item.metadata["page"]
-            text = await page_text(ctx, item)
+            text = await item.text(ctx)
             recovered: set[str] = set(item.metadata.get("recovered_figures") or [])
-            source = " ".join(text.split())
-            blocks = item.metadata["blocks"]
+            try:
+                entries = [ListLabel.model_validate(entry) for entry in item.metadata.get("list_labels") or []]
+            except ValidationError as e:
+                raise ValueError(f"Page {page}: invalid list_labels: {e}") from e
+            list_labels = {entry.id: entry.label or "" for entry in entries}
+            source = ESCAPED_PIPE.sub("|", " ".join(text.split()))
+            blocks = item.metadata[self.blocks_key]
             try:
                 decisions = [BlockDecision.model_validate(decision) for decision in item.metadata["decisions"]]
             except ValidationError as e:
@@ -205,9 +464,8 @@ class BuildPageAgent(BaseModel, Step):
                 raise RuntimeError(f"Page {page}: blocks {missing} have no decision")
             figure_ids = {block["id"] for block in blocks if block["type"] == "figure"}
             labels: dict[str, list[str]] = {}
-            label_flags: dict[str, list[str]] = {}
-            label_ignored: dict[str, str] = {}
-            box_titles = {decision.box_of for decision in decisions_by_id.values()}
+            label_flags: dict[str, list[ReviewFlag]] = {}
+            label_ignored: dict[str, ReviewFlag] = {}
             for block in blocks:
                 decision = decisions_by_id[block["id"]]
                 if target := decision.label_of:
@@ -215,56 +473,18 @@ class BuildPageAgent(BaseModel, Step):
                         raise RuntimeError(f"Page {page}: block {block['id']} labels {target!r}, which is not a block on the page")
                     if decision.action == "drop":
                         if target in figure_ids:
-                            label_flags.setdefault(target, []).append(f"label ignored: block {block['id']} is dropped")
+                            label_flags.setdefault(target, []).append(_flag("label_dropped", f"label ignored: block {block['id']} is dropped"))
                         continue
                     if target not in figure_ids:
-                        label_ignored[block["id"]] = f"label ignored: {target} is not a figure block"
+                        label_ignored[block["id"]] = _flag("label_ignored_target", f"label ignored: {target} is not a figure block")
+                    elif decisions_by_id[target].action == "drop":
+                        label_ignored[block["id"]] = _flag("label_ignored_dropped", f"label ignored: figure {target} is dropped")
                     elif block["type"] not in ("paragraph", "heading"):
-                        label_ignored[block["id"]] = f"label ignored: a {block['type']} cannot label a figure"
-                    elif decision.box_of or block["id"] in box_titles:
-                        label_ignored[block["id"]] = "label ignored: the block is part of a box"
+                        label_ignored[block["id"]] = _flag("label_ignored_type", f"label ignored: a {block['type']} cannot label a figure")
                     else:
                         labels.setdefault(target, []).append(block["text"])
                         if decision.action == "flag":
-                            label_flags.setdefault(target, []).append(decision.reason)
-            order = {block["id"]: index for index, block in enumerate(blocks)}
-            boxes: dict[str, list[dict[str, Any]]] = {}
-            box_flags: dict[str, list[str]] = {}
-            ignored = {}
-            for block in blocks:
-                decision = decisions_by_id[block["id"]]
-                if title := decision.box_of:
-                    if title not in order:
-                        raise RuntimeError(f"Page {page}: block {block['id']} is in box {title!r}, which is not a block on the page")
-                    if decisions_by_id[title].action == "drop" or decisions_by_id[title].box_of:
-                        problem = "its box title is dropped or is itself in a box"
-                    elif blocks[order[title]]["type"] not in ("paragraph", "heading"):
-                        problem = f"its box title is a {blocks[order[title]]['type']}, not a paragraph or heading"
-                    elif order[title] >= order[block["id"]]:
-                        problem = "it comes before its box title"
-                    elif block["type"] not in ("paragraph", "heading", "list"):
-                        problem = f"a {block['type']} cannot be inside a box"
-                    else:
-                        problem = ""
-                    if problem:
-                        ignored[block["id"]] = f"box grouping ignored: {problem}"
-                    else:
-                        boxes.setdefault(title, []).append(block)
-                        if decision.action == "flag":
-                            box_flags.setdefault(title, []).append(decision.reason)
-                        box_flags.setdefault(title, []).extend(colour_reasons(block, decision))
-            for title, members in list(boxes.items()):
-                member_ids = {member["id"] for member in members}
-                if any(block["id"] not in member_ids for block in blocks[order[title] + 1 : order[members[-1]["id"]]]):
-                    ignored.update({member["id"]: "box grouping ignored: other blocks sit between its parts" for member in members})
-                    del boxes[title]
-                    box_flags.pop(title, None)
-            recovered_texts = [
-                " ".join(part.split())
-                for text in item.metadata.get("converted_texts") or []
-                for part in re.split(r"\n\s*\n", str(text))
-                if part.strip()
-            ]
+                            label_flags.setdefault(target, []).append(_flag("decision", decision.reason))
             kept = []
             removed = []
             position = 0
@@ -285,85 +505,43 @@ class BuildPageAgent(BaseModel, Step):
                     else:
                         removed.append({"kind": decision.reason, "value": "\n".join(strings)})
                     continue
-                for string in strings:
+                for string in (ESCAPED_PIPE.sub("|", string) for string in strings):
                     found = source.find(string, position)
                     if found < 0 and string in source:
                         raise RuntimeError(f"Page {page}: block {block['id']} is out of source order: {string!r}")
                     if found < 0:
                         raise RuntimeError(f"Page {page}: block {block['id']} text is not in the OCR text: {string!r}")
                     position = found + len(string)
-                if (decision.label_of and block["id"] not in label_ignored) or (decision.box_of and block["id"] not in ignored):
+                if decision.label_of and block["id"] not in label_ignored:
                     continue
-                if members := [member for member in boxes.get(block["id"], []) if decisions_by_id[member["id"]].action != "drop"]:
+                label_reasons = []
+                if block["type"] == "list":
+                    printed = ["" if _is_bullet(marker, self.bullets) else marker for marker in block["markers"]]
+                    read = [list_labels.get(f"{block['id']}.{index}") for index in range(len(printed))]
+                    item_labels = [ocr if label is None or label == ocr else label if is_label(label) else "" for ocr, label in zip(printed, read, strict=True)]
+                    if item_labels != printed:
+                        label_reasons.append(_flag("list_labels", "list labels read from the page differ from the OCR numbering"))
                     block = {
                         **block,
-                        "type": "table",
-                        "text": "",
-                        "header": [box_text(block)],
-                        "rows": [[" ".join(box_text(member) for member in members)]],
+                        "items": [_without_label(item, label) for item, label in zip(block["items"], item_labels, strict=True)],
+                        "markers": list(item_labels),
                     }
                 reasons = [
-                    *([decision.reason] if decision.action == "flag" else []),
-                    *colour_reasons(block, decision),
+                    *(block.get("flags") or []),
+                    *([_flag("decision", decision.reason)] if decision.action == "flag" else []),
+                    *label_reasons,
                     *label_flags.get(block["id"], []),
-                    *([ignored[block["id"]]] if block["id"] in ignored else []),
+                    *([_flag("recovered_figure", "figure added by a recovery step, check its place")] if block["type"] == "figure" and block["image_id"] in recovered else []),
                     *([label_ignored[block["id"]]] if block["id"] in label_ignored else []),
-                    *box_flags.get(block["id"], []),
-                    *(["figure added by a recovery step, check its place"] if block["image_id"] in recovered else []),
-                    *(
-                        ["paragraph written from a figure, check its place"]
-                        if block["type"] == "paragraph" and any(part in " ".join(str(block["text"]).split()) for part in recovered_texts)
-                        else []
-                    ),
                 ]
                 kept.append(
                     {
                         **block,
                         "text": "\n".join(labels[block["id"]]) if block["id"] in labels else block["text"],
-                        "review_needed": bool(reasons),
-                        "review_reason": "; ".join(reasons),
+                        "flags": reasons,
                     }
                 )
-            moves = {block["id"]: decisions_by_id[block["id"]].after_of for block in blocks if decisions_by_id[block["id"]].after_of}
-            if unknown := sorted(set(moves.values()) - set(order) - {"start"}):
-                raise RuntimeError(f"Page {page}: blocks move after unknown block ids {unknown}")
-            placed: Counter[str] = Counter()
-            for block_id, target in moves.items():
-                moving = next((candidate for candidate in kept if candidate["id"] == block_id), None)
-                if moving is None:
-                    decision = decisions_by_id[block_id]
-                    if decision.action == "drop":
-                        problem = f"the moving block {block_id} is dropped"
-                        flagged = next((candidate for candidate in kept if candidate["id"] == target), kept[0] if kept else None)
-                    elif decision.box_of:
-                        problem = "the moving block is inside a box"
-                        flagged = next((candidate for candidate in kept if candidate["id"] == decision.box_of), None)
-                    elif decision.label_of:
-                        problem = "the moving block is a label"
-                        flagged = next((candidate for candidate in kept if candidate["id"] == decision.label_of), None)
-                    else:
-                        continue
-                    if flagged is not None:
-                        flagged["review_needed"] = True
-                        flagged["review_reason"] = "; ".join(filter(None, [flagged["review_reason"], f"move ignored: {problem}"]))
-                    continue
-                if target == block_id:
-                    problem = "a block cannot follow itself"
-                elif moving["image_id"] not in recovered:
-                    problem = "only a figure added by a recovery step can move"
-                elif target != "start" and target not in {candidate["id"] for candidate in kept}:
-                    problem = "the block it should follow is not on the page"
-                else:
-                    problem = ""
-                if problem:
-                    moving["review_needed"] = True
-                    moving["review_reason"] = "; ".join(filter(None, [moving["review_reason"], f"move ignored: {problem}"]))
-                    continue
-                kept.remove(moving)
-                anchor = -1 if target == "start" else next(index for index, candidate in enumerate(kept) if candidate["id"] == target)
-                kept.insert(anchor + 1 + placed[target], moving)
-                placed[target] += 1
-            markers = Counter(MARKER.findall(text))
+            markers = Counter(IMAGE_MARKER.findall(text))
             dropped_ids = {block["image_id"] for block in blocks if block["type"] == "figure" and decisions_by_id[block["id"]].action == "drop"}
             figures = Counter(block["image_id"] for block in kept if block["type"] == "figure") + Counter(dropped_ids)
             if markers != figures:

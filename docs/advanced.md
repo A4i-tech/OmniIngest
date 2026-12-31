@@ -354,7 +354,7 @@ The `params` argument sets pipeline parameters. The `output` argument accepts an
 
 ## Tracing with Langfuse
 
-OmniIngest does not set up tracing. The host app does all setup. OmniIngest tags model calls and creates spans for steps and provider calls.
+OmniIngest does not set up tracing. The host app does all setup. OmniIngest only tags model calls.
 
 The host app must do these steps:
 
@@ -377,32 +377,32 @@ Agent.instrument_all(settings)
 Embedder.instrument_all(settings)
 ```
 
-OmniIngest creates these OpenTelemetry spans:
-
-- One span for each step. The span name is the step `name`, then the step `description`, then the step type.
-- One span for each OCR, translation, speech-to-text and text-to-speech call that does not go through pydantic-ai. The span records the provider and the model. It does not record page content or error text.
-
-The spans do nothing when the host app did not set up tracing.
-
-To name a model step, set `name` in its configuration:
-
-```yaml
-- agent: extract
-  config:
-    name: book_profile
-```
-
-The name becomes the step tag and the agent name. Without it, every `extract` step has the same tag.
-
-OmniIngest tags each model call with three values:
+OmniIngest tags each model call with these values:
 
 - The Langfuse session. This is `ctx.metadata["trace_session"]`, or the run ID if you do not set it.
-- The step name.
-- The `page` of the extract item.
+- `step_type`, the agent name, and `step_name`, the `name` of the step in the pipeline YAML. `step_name` is the agent name if the step has no `name`.
+- The `page` of the `extract` or `ocr` item.
+
+Mistral, Sarvam and Azure Document Intelligence OCR calls do not go through pydantic-ai. OmniIngest emits an OpenTelemetry span for each of them on the global tracer provider. The span holds the provider, model, page and duration. It holds no prompt or document content by default. It describes the input by media type, size and SHA-256 hash, so that the host app can find its own copy of the file. To record the text that OCR returned, set `ctx.metadata["trace_ocr_output"] = True`. A failed span records the error type, not the error message.
+
+OmniIngest also sets `session.id`, `omni_ingest.step_type`, `omni_ingest.step_name` and `omni_ingest.page` on its own spans, where known, so that hosts without Langfuse can filter by them. Spans that pydantic-ai emits do not get these attributes; they sit under the step span.
+
+OmniIngest also opens a span for each pipeline run and each step, so the calls of one run form one trace. A step span is named by `step_name`. The trace and its run span are named by `ctx.metadata["trace_name"]`. If the host app does not set it, the name is the `pipeline_id` followed by `trace_session`, when set. A trace name needs a Langfuse version that supports `trace_name`; older versions keep the other tags.
+
+OmniIngest spans go to the global tracer provider. If the host app gives Langfuse its own provider, it must pass the same provider to OmniIngest and to pydantic-ai. Otherwise model calls appear without their step.
+
+```python
+from omni_ingest.core.tracing import set_tracer_provider
+
+set_tracer_provider(provider)
+Agent.instrument_all(InstrumentationSettings(tracer_provider=provider, include_content=False))
+```
 
 The tags do nothing when Langfuse is not installed. They also do nothing when the host app did not set up Langfuse.
 
-The tests in `tests/unit/test_tracing_coverage.py` fail when a registered engine or an adapter SDK call has no span. They also fail when another module imports a known provider SDK or HTTP client. A new SDK must go in their list.
+Translation, speech-to-text and text-to-speech calls through a provider SDK also get a span, with the provider and the model. These spans hold no page content or error text.
+
+The tests in `tests/unit/test_tracing_coverage.py` fail when a registered engine or an adapter SDK call has no span. They also fail when another module imports a known provider SDK or HTTP client. Add a new SDK to their list.
 
 ## PDF handling
 
@@ -441,7 +441,7 @@ Markdown output converts WebP images and CMYK JPEG images to PNG. If the convers
 
 All pdfium work runs on one thread. pdfium is not thread-safe, even across documents. The `workers` setting limits how many jobs wait in the queue. It does not run pdfium work in parallel.
 
-`drop_text_figures` and `decode_codes` read QR codes and barcodes. They need the `codes` extra: `pip install omni-ingest[codes]`.
+`clean_figures` and `decode_codes` read QR codes and barcodes. They need the `codes` extra: `pip install omni-ingest[codes]`.
 
 ## Braille (BRF)
 

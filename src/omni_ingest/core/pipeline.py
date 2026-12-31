@@ -34,12 +34,12 @@ from ..parser import read_resources
 from ..port.content import default_content_resolver
 from ..port.ocr import default_factory as default_ocr_factory
 from ..port.speech import default_stt_factory, default_tts_factory
-from .model import AgentMixin, KnowledgeItem, PipelineCheckpoint, PipelineConfig, ResolvedResource, Resource, Step, StepConfig, StepResult, StepStatus, ValidationCheck, ValidationMode
+from .model import KnowledgeItem, PipelineCheckpoint, PipelineConfig, ResolvedResource, Resource, Step, StepConfig, StepResult, StepStatus, ValidationCheck, ValidationMode
 from .ocr import OcrFactory
 from .output import Output, OutputResult
 from .protocol import ContentResolver, MetadataStore, VectorStore
 from .speech import SttFactory, TTSFactory
-from .tracing import otel_span, session_id, trace_scope
+from .tracing import group_span, session_id, trace_scope
 
 DEFAULT_MAX_CONCURRENT_RESOURCES = 8
 PIPELINE_RUNNERS: dict[UUID, PipelineRunner] = {}
@@ -109,6 +109,9 @@ class IngestionContext(Generic[ResourceT]):  # noqa: UP046
             event.publish(event.PipelineStepProgressEvent(run_id=self.run_id, tenant_id=self.tenant_id, step_name=step_name, step=step, completed=completed, total=total, message=message))
 
 
+FLAG_WRITING_STEPS = {"build_page", "place_by_layout", "decode_codes"}
+AGGREGATE_STEP = "aggregate_review_feedback"
+REMOVED_STEPS = {"page_image": "Set keep_source: true on ocr.", "drop_text_figures": "Use clean_figures."}
 StepFactory: TypeAlias = dict[str, type[Step]]
 _STEP_FACTORY: StepFactory = {
     "text": agent.modality.TextAgent,
@@ -120,12 +123,13 @@ _STEP_FACTORY: StepFactory = {
     "page_stitching": agent.chunking.PageStitchingAgent,
     "timed_chunking": agent.chunking.TimedChunkingAgent,
 
-    "page_image": agent.page.PageImageAgent,
     "parse_page": agent.page.ParsePageAgent,
     "build_page": agent.page.BuildPageAgent,
+    "aggregate_review_feedback": agent.governance.AggregateReviewFeedbackAgent,
 
     "recover_figures": agent.figure.RecoverFiguresAgent,
-    "drop_text_figures": agent.figure.DropTextFiguresAgent,
+    "clean_figures": agent.figure.CleanFiguresAgent,
+    "place_by_layout": agent.figure.PlaceByLayoutAgent,
     "decode_codes": agent.figure.DecodeCodesAgent,
 
     "prompt": agent.enrichment.PromptAgent,
@@ -151,7 +155,7 @@ class PipelineRunner:
     Steps in a stage run concurrently against the same ingestion context.
     """
 
-    def __init__(self, steps: list[Step] | Mapping[str, list[Step]], pipeline_version_id: UUID | None = None, toolsets: Mapping[str, AbstractToolset] = {}, logger: logging.Logger | None = None, step_descriptions: Mapping[int, str] | None = None, step_validations: Mapping[int, list[ValidationCheck]] | None = None):
+    def __init__(self, steps: list[Step] | Mapping[str, list[Step]], pipeline_version_id: UUID | None = None, toolsets: Mapping[str, AbstractToolset] = {}, logger: logging.Logger | None = None, step_descriptions: Mapping[int, str] | None = None, step_validations: Mapping[int, list[ValidationCheck]] | None = None, step_names: Mapping[int, str] | None = None, pipeline_id: str | None = None):
         self.stages = dict(steps) if isinstance(steps, Mapping) else {f"stage-{i}-{uuid4().hex[:8]}": [step] for i, step in enumerate(steps, 1)}
         self.steps = [step for stage in self.stages.values() for step in stage]
         for stage, stage_steps in self.stages.items():
@@ -163,6 +167,8 @@ class PipelineRunner:
         self.output_result: OutputResult | None = None
         self.step_descriptions = dict(step_descriptions or {})
         self.step_validations = dict(step_validations or {})
+        self.step_names = dict(step_names or {})
+        self.pipeline_id = pipeline_id
 
         if logger is None:
             logger = logging.getLogger(__name__)
@@ -209,10 +215,15 @@ class PipelineRunner:
         PIPELINE_RUNNERS[ctx.run_id] = self
         try:
             result = []
-            async for e in self._run(ctx, stage):
-                event.publish(e)
-                if isinstance(e, event.PipelineStepEndEvent):
-                    result.append(e.step_result)
+            name = ctx.metadata.get("trace_name") or " ".join(filter(None, (self.pipeline_id or "pipeline", ctx.metadata.get("trace_session"))))
+            # The name has its own scope, so that a langfuse too old for it still gets the session.
+            with trace_scope(session_id=session_id(ctx)), trace_scope(trace_name=name), group_span(name) as span:
+                async for e in self._run(ctx, stage):
+                    event.publish(e)
+                    if isinstance(e, event.PipelineStepEndEvent):
+                        result.append(e.step_result)
+                        if e.step_result.status == StepStatus.FAILURE:
+                            span.set_status(StatusCode.ERROR)
             success = all(r.status != StepStatus.FAILURE for r in result)
             if success:
                 await ctx.store.set_pipeline_checkpoint(ctx.run_id, None)
@@ -289,11 +300,10 @@ class PipelineRunner:
 
     async def _run_step(self, ctx: IngestionContext[ResolvedResource], step_name: str, step: Step, validation: list[ValidationCheck]) -> StepResult:
         token = _CURRENT_STEP.set((step_name, step))
-        name = step.name if isinstance(step, AgentMixin) else None
-        tag, label = name or step_name, name or self.step_descriptions.get(id(step)) or step_name
+        name = self.step_names.get(id(step), step_name)
         try:
-            with trace_scope(session_id=session_id(ctx), step=tag), otel_span(label, "invoke_workflow") as span:
-                result = await self._execute_step(ctx, step, validation)
+            with trace_scope(session_id=session_id(ctx), step_type=step_name, step_name=name), group_span(name) as span:
+                result = await self._run_validated_step(ctx, step, validation)
                 if result.status == StepStatus.FAILURE:
                     span.set_status(StatusCode.ERROR)
                 return result
@@ -303,7 +313,7 @@ class PipelineRunner:
         finally:
             _CURRENT_STEP.reset(token)
 
-    async def _execute_step(self, ctx: IngestionContext[ResolvedResource], step: Step, validation: list[ValidationCheck]) -> StepResult:
+    async def _run_validated_step(self, ctx: IngestionContext[ResolvedResource], step: Step, validation: list[ValidationCheck]) -> StepResult:
         if skipped := self._validate(ctx, validation, {"condition"})[0]:
             return skipped.model_copy(update={"status": StepStatus.SKIPPED})
         failed, stop_validation = self._validate(ctx, validation, {"before", "plain"})
@@ -320,7 +330,7 @@ class PipelineRunner:
             "items": [{"id": str(item.id), "source_uri": item.source_uri, "metadata": item.metadata} for item in ctx.items],
         }
         if result is not None:
-            doc["result"] = result.model_dump(mode="json", exclude={"items": {"__all__": {"content"}}})
+            doc["result"] = result.model_dump(mode="json", exclude={"items": {"__all__": {"content", "original_content"}}})
         for check in validation:
             if check.mode not in modes:
                 continue
@@ -376,6 +386,8 @@ def register_step(id: str, cls: type[Step], override: bool = False):
 def get_step_class(id: str, factory: StepFactory | None = None) -> type[Step]:
     factory = factory or _STEP_FACTORY
     if id not in factory:
+        if id in REMOVED_STEPS:
+            raise ValueError(f"{id} was removed in 2.0.3. {REMOVED_STEPS[id]}")
         raise ValueError(f"Step {id} not found")
     return factory[id]
 
@@ -401,20 +413,28 @@ def create_pipeline_from_config(config_path: Path, factory: StepFactory | None =
     stages: dict[str, list[Step]] = {}
     descriptions = {}
     validations = {}
-    for s in _flatten_steps(_resolve_pipeline_steps(config, config_args or {}, config_path), config_path.parent, factory):
+    names = {}
+    flat = _flatten_steps(_resolve_pipeline_steps(config, config_args or {}, config_path), config_path.parent, factory)
+    agents = [s.agent for s in flat]
+    for index, name in enumerate(agents):
+        if name in FLAG_WRITING_STEPS and AGGREGATE_STEP not in agents[index + 1 :]:
+            raise ValueError(f"Step {name} adds review flags, so a later {AGGREGATE_STEP} step must merge them. Add {AGGREGATE_STEP} after it.")
+    for s in flat:
         stage = s.stage if s.stage is not None else f"stage-{len(stages) + 1}-{uuid4().hex[:8]}"
         if stage in stages and stage != next(reversed(stages)):
             raise ValueError(f"Stage {stage} must be contiguous")
         cls = get_step_class(s.agent, factory)
         kwargs = _resolve_step_kwargs(cls, s.config, {})
         step = cls(**kwargs)
+        if s.name:
+            names[id(step)] = s.name
         if s.description:
             descriptions[id(step)] = s.description
         if s.validation:
             validations[id(step)] = s.validation
         stages.setdefault(stage, []).append(step)
     toolsets = {k: MCPToolset(Client(MCPConfig(mcpServers={k: v}).to_dict())) for k, v in config.tool_vendors.items()}
-    return PipelineRunner(steps=stages, toolsets=toolsets, step_descriptions=descriptions, step_validations=validations)
+    return PipelineRunner(steps=stages, toolsets=toolsets, step_descriptions=descriptions, step_validations=validations, step_names=names, pipeline_id=config.pipeline_id)
 
 
 def _load_pipeline_config(path: Path) -> PipelineConfig:
@@ -468,6 +488,7 @@ def _resolve_pipeline_steps(config: PipelineConfig, overrides: dict[str, Any], c
     return [
         StepConfig(
             agent=step.agent,
+            name=step.name,
             description=step.description,
             stage=step.stage,
             config=_interpolate_value(step.config, {"config": values}),

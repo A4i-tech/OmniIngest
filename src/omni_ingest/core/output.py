@@ -42,7 +42,7 @@ async def json_dump_context(ctx: IngestionContext[ResolvedResource]) -> dict[str
     return {
         "resource": {**await _json_dump_content(ctx.resource.content, ctx), **ctx.resource.model_dump(mode="json", exclude={"content"})},
         "metadata": ctx.metadata,
-        "items": [{**await _json_dump_content(item.content, ctx), **item.model_dump(mode="json", exclude={"content"})} for item in ctx.items],
+        "items": [{**await _json_dump_content(item.content, ctx), **item.model_dump(mode="json", exclude={"content", "original_content"})} for item in ctx.items],
     }
 
 
@@ -128,7 +128,7 @@ class PickleFileOutput(FileOutput):
         runs: list[dict[str, Any]] = [{
             "resource": {**ctx.resource.content.model_dump(mode="python", exclude={"data"}), **ctx.resource.model_dump(mode="python", exclude={"content"}), "content": await ctx.resource.content.read(ctx)},
             "metadata": ctx.metadata,
-            "items": [{**item.content.model_dump(mode="python", exclude={"data"}), **item.model_dump(mode="python", exclude={"content"}), "content": await item.content.read(ctx)} for item in ctx.items],
+            "items": [{**item.content.model_dump(mode="python", exclude={"data"}), **item.model_dump(mode="python", exclude={"content", "original_content"}), "content": await item.content.read(ctx)} for item in ctx.items],
         } for ctx in ctxs]
         data = runs[0] if len(runs) == 1 else {"runs": runs}
         await asyncio.to_thread(self._write, pickle.dumps(data), mode="wb")

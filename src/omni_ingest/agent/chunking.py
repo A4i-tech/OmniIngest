@@ -45,7 +45,9 @@ class PageChunkingAgent(BaseModel, Step):
             for i, page in enumerate(reader.pages, 1):
                 metadata = source.metadata | {"page": i}
                 if self.mode == "pdf":
-                    items.append(KnowledgeItem(content=ByteContent.from_uri(resource_pages_uri([i]), content_type="application/pdf", content_encoding=enc), tenant_id=source.tenant_id, source_uri=source.source_uri, metadata=metadata))
+                    content = ByteContent.from_uri(resource_pages_uri([i]), content_type="application/pdf", content_encoding=enc)
+                    content.metadata["page"] = i
+                    items.append(KnowledgeItem(content=content, tenant_id=source.tenant_id, source_uri=source.source_uri, metadata=metadata))
                 elif text := page.extract_text().strip():
                     items.append(KnowledgeItem(content=ByteContent.from_bytes(text.encode(enc), content_type="text/plain", content_encoding=enc), tenant_id=source.tenant_id, source_uri=source.source_uri, metadata=metadata))
                 ctx.progress(i, total, f"page {i}/{total}")

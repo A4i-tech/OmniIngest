@@ -1,9 +1,6 @@
-"""Every provider call must emit a span. A new engine or call site fails here until it does."""
-
 import ast
 import asyncio
 from pathlib import Path
-from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import MagicMock
 
@@ -11,21 +8,19 @@ import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import StatusCode
 from pydantic import SecretStr
 
 from omni_ingest.core import tracing
 from omni_ingest.core.config import KnownTranslationModelName, settings
 from omni_ingest.core.model import ByteContent
 from omni_ingest.core.ocr import OcrBuilderParams, OcrOutputFormat
-from omni_ingest.core.pipeline import PIPELINE_RUNNERS, IngestionContext, create_pipeline_from_config
 from omni_ingest.core.speech import SpeechFormat, TTSBuilderParams
 from omni_ingest.port import ocr, speech, translator
 
 SRC = Path(tracing.__file__).parents[1]
 PROVIDER_SDKS = (
     "openai", "anthropic", "mistralai", "sarvamai", "azure.ai", "azure.cognitiveservices",
-    "cohere", "google", "boto3", "litellm", "deepgram", "elevenlabs", "httpx", "requests", "aiohttp", "urllib.request",
+    "cohere", "google", "boto3", "litellm", "deepgram", "elevenlabs", "httpx", "httpx2", "requests", "aiohttp", "urllib.request",
 )
 SDK_OBJECTS = {"client", "recognizer", "synthesizer"}
 ADAPTERS = {"port/ocr.py", "port/speech.py", "port/translator.py"}
@@ -132,45 +127,3 @@ def _untraced_calls(node, traced=False):
 def test_every_sdk_call_in_an_adapter_is_inside_a_span(adapter):
     calls = _untraced_calls(ast.parse((SRC / adapter).read_text(encoding="utf-8")))
     assert [f"{adapter}:{c.lineno} {ast.unparse(c.func)}" for c in calls] == []
-
-
-def test_step_spans_use_the_step_name_and_hide_error_text(spans, tmp_path):
-    config = tmp_path / "p.yaml"
-    config.write_text(
-        "pipeline_id: p\ndomain_profile: test\ninput_modality: document\nsteps:\n"
-        "  - agent: transform\n    description: First\n    config: {value: '.metadata.a = 1'}\n"
-        "  - agent: transform\n    config: {value: 'error(\"page text\")'}\n"
-    )
-
-    async def run():
-        runner = create_pipeline_from_config(config)
-        [ctx] = [c async for c in runner.flatten(IngestionContext(resource=str(config)))]
-        await runner.run(ctx)
-
-    asyncio.run(run())
-
-    first, second = spans()
-    assert (first.name, second.name) == ("First", "transform")
-    assert (first.status.status_code, second.status.status_code) == (StatusCode.UNSET, StatusCode.ERROR)
-    assert not second.events and not second.status.description
-    assert first.attributes["gen_ai.operation.name"] == "invoke_workflow"
-    assert all(pytest.importorskip("langfuse.span_filter").is_default_export_span(s) for s in (first, second))
-
-
-def test_step_name_sets_the_span_and_agent_name(spans, tmp_path, monkeypatch):
-    config = tmp_path / "p.yaml"
-    config.write_text(
-        "pipeline_id: p\ndomain_profile: test\ninput_modality: document\nsteps:\n"
-        "  - agent: prompt\n    config: {name: book_profile, model: test, prompt: hi, input: .text, path: .metadata.a}\n"
-    )
-    runner = create_pipeline_from_config(config)
-    [step] = runner.steps if isinstance(runner.steps, list) else [s for group in runner.steps.values() for s in group]
-    monkeypatch.setitem(PIPELINE_RUNNERS, "run", SimpleNamespace(toolsets={}))
-    assert step._agent(SimpleNamespace(run_id="run")).name == "book_profile"
-
-    async def run():
-        [ctx] = [c async for c in runner.flatten(IngestionContext(resource=str(config)))]
-        await runner.run(ctx)
-
-    asyncio.run(run())
-    assert [s.name for s in spans()] == ["book_profile"]

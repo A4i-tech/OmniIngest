@@ -176,6 +176,7 @@ async def test_page_chunking_pdf_mode_emits_virtual_page_items():
     assert result.status == StepStatus.SUCCESS
     assert result.metadata == {"page_count": 2, "mode": "pdf"}
     assert [item.metadata["page"] for item in result.items] == [1, 2]
+    assert [item.content.metadata["page"] for item in result.items] == [1, 2]
     assert all([await item.content.content_type(ctx) == "application/pdf" for item in result.items])
     assert [item.content.uri for item in result.items] == ["omni-ingest://resource/pages/1", "omni-ingest://resource/pages/2"]
     assert all(item.content.data == b"" for item in result.items)

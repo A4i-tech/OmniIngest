@@ -16,6 +16,7 @@ from ..core.speech import (
     SpeechFormat,
     Stt,
     SttFactory,
+    TTSBuilder,
     TTSBuilderParams,
     TTSFactory,
     TTSModel,
@@ -155,7 +156,7 @@ def azure_tts_builder(params: TTSBuilderParams) -> TTSModel:
     return model
 
 
-TTS_BUILDERS = {"azure": azure_tts_builder}
+TTS_BUILDERS: dict[str, TTSBuilder] = {"azure": azure_tts_builder}
 
 
 def default_tts_factory() -> TTSFactory:
